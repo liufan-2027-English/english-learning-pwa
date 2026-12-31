@@ -44,10 +44,10 @@ async def synthesize_one(task: dict, semaphore: asyncio.Semaphore) -> tuple[str,
                     temporary.unlink()
                 communicator = edge_tts.Communicate(
                     task["text"],
-                    voice=VOICE,
-                    rate=RATE,
-                    volume=VOLUME,
-                    pitch=PITCH,
+                    voice=task.get("voice", VOICE),
+                    rate=task.get("rate", RATE),
+                    volume=task.get("volume", VOLUME),
+                    pitch=task.get("pitch", PITCH),
                 )
                 await communicator.save(str(temporary))
                 if not temporary.exists() or temporary.stat().st_size < 300:
