@@ -1,7 +1,7 @@
 (function () {
   'use strict';
 
-  const APP_VERSION = '3.2.0';
+  const APP_VERSION = '3.2.1';
   const SCHEMA_VERSION = 1;
   const DB_NAME = 'englishStudioDB';
   const DB_VERSION = 1;
@@ -53,6 +53,8 @@
   let studyAutoTimer = null;
   let studyMoreOpen = false;
   let studyLookupMode = false;
+  let historyApplying = false;
+  let historyLocked = false;
 
   const FALLBACK_KEY = 'englishStudioFallbackState';
   const CHECKPOINT_KEY = 'englishStudioResumeCheckpointV1';
@@ -373,6 +375,17 @@
     return local && local.entry.audio ? local.entry.audio : '';
   }
 
+  function wordAudioState(word) {
+    const key = wordLookupKey(word);
+    const localPath = wordAudioPath(word);
+    if (localPath && audioManifest.files.includes(localPath)) return { ready: true, path: localPath, source: 'word-pack' };
+    const direct = directCourseWord(word);
+    if (direct) return { ready: true, path: audioPathFor(direct.id), source: 'course' };
+    const cached = state.dictionaryCache[key];
+    if (cached && cached.audio) return { ready: true, url: cached.audio, source: 'dictionary' };
+    return { ready: false, path: localPath, source: 'preparing' };
+  }
+
   function wordOccurrences(word) {
     const target = wordLookupKey(word);
     if (!target) return [];
@@ -393,39 +406,24 @@
     }).join('');
   }
 
-  function dictionarySummary(cache) {
-    if (!cache || !cache.meanings) return '';
-    return cache.meanings.slice(0, 4).map(group => `
-      <section class="dictionary-sense">
-        <strong>${escapeHTML(group.partOfSpeech || '释义')}</strong>
-        <ol>${(group.definitions || []).slice(0, 4).map(definition => `
-          <li>${escapeHTML(definition.definition || '')}</li>`).join('')}</ol>
-      </section>`).join('');
-  }
-
   function wordCardHTML(word, loading = false) {
     const key = wordLookupKey(word);
     const saved = state.wordbook[key];
     const annotation = saved || { status: 'seen', note: '', source: 'lookup' };
     const direct = directCourseWord(word);
     const local = lookupVocabulary(word);
-    const cache = state.dictionaryCache[key];
-    const occurrences = wordOccurrences(word);
-    const phonetic = cache && cache.phonetic ? cache.phonetic : '';
-    const audio = cache && cache.audio ? cache.audio : '';
-    const synonyms = cache && Array.isArray(cache.synonyms) ? cache.synonyms.slice(0, 8) : [];
+    const audioState = wordAudioState(word);
+    const occurrences = wordOccurrences(word).filter(item => item.source === 'course' && item.audioId).slice(0, 3);
     return `
       <div class="word-card">
         <div class="word-card-head">
-          <div><h3>${escapeHTML(word)}</h3>${phonetic ? `<p class="word-phonetic">${escapeHTML(phonetic)}</p>` : ''}</div>
-          <button class="btn btn-small btn-secondary" type="button" data-action="play-word-audio" data-word="${escapeHTML(word)}" data-url="${escapeHTML(audio)}">听读音</button>
+          <div><h3>${escapeHTML(word)}</h3>${local && !local.exact ? `<p class="word-source">${escapeHTML(word)} → ${escapeHTML(local.entry.word)}</p>` : ''}</div>
+          <button class="btn btn-small ${audioState.ready ? '' : 'btn-secondary'}" type="button" data-action="play-word-audio" data-word="${escapeHTML(word)}" ${audioState.ready ? '' : 'disabled'}>${audioState.ready ? '▶ 听读音' : '读音准备中'}</button>
         </div>
-        ${local ? `<div class="word-primary-meaning wordbook-primary"><span>词书释义</span><strong>${escapeHTML(local.entry.meaning)}</strong></div><p class="word-source">${escapeHTML((VOCABULARY.groups || []).find(group => group.id === local.entry.group)?.label || '')} · 第 ${local.entry.order} 词${local.exact ? '' : ` · 词形 ${escapeHTML(word)} → ${escapeHTML(local.entry.word)}`}</p>` : ''}
+        ${local ? `<div class="word-primary-meaning wordbook-primary"><span>中文释义</span><strong>${escapeHTML(local.entry.meaning)}</strong></div>` : ''}
         ${direct && !local ? `<div class="word-primary-meaning"><span>课程释义</span><strong>${escapeHTML(direct.zh)}</strong></div>` : ''}
-        ${dictionarySummary(cache)}
-        ${loading ? '<p class="section-description">正在补充更多解释…</p>' : ''}
-        ${synonyms.length ? `<p class="word-synonyms"><strong>近义词：</strong>${synonyms.map(escapeHTML).join(' · ')}</p>` : ''}
-        ${occurrences.length ? `<section class="word-occurrences"><h4>带声音的例句</h4>${occurrences.map(item => `<div><p>${sentenceTextHTML(item.en)}</p><small>${escapeHTML(item.zh)}</small>${item.source === 'course' ? `<button class="example-play" type="button" data-action="play-example-audio" data-item="${escapeHTML(item.audioId || item.id)}">▶ 播放例句</button>` : ''}</div>`).join('')}</section>` : ''}
+        ${!local && !direct ? '<p class="section-description">本地词书暂时没有这个词的释义。</p>' : ''}
+        ${occurrences.length ? `<section class="word-occurrences"><h4>带声音的例句</h4>${occurrences.map(item => `<div><p>${sentenceTextHTML(item.en)}</p><small>${escapeHTML(item.zh)}</small><button class="example-play" type="button" data-action="play-example-audio" data-item="${escapeHTML(item.audioId || item.id)}">▶ 播放例句</button></div>`).join('')}</section>` : ''}
         <label class="field-label">我的笔记<textarea class="text-area" id="wordCardNote" style="min-height:90px" placeholder="搭配、易错点、自己的记忆方法">${escapeHTML(annotation.note || '')}</textarea></label>
         <div class="button-row">
           <button class="btn btn-small ${annotation.status === 'learning' ? '' : 'btn-secondary'}" type="button" data-action="save-word-status" data-word="${escapeHTML(word)}" data-status="learning" data-note-id="wordCardNote">正在学</button>
@@ -433,34 +431,6 @@
           <button class="btn btn-small btn-soft" type="button" data-action="save-word-status" data-word="${escapeHTML(word)}" data-status="favorite" data-note-id="wordCardNote">收藏</button>
         </div>
       </div>`;
-  }
-
-  async function enrichDictionary(word) {
-    const key = normalizeWord(word);
-    if (!key || state.dictionaryCache[key]) return state.dictionaryCache[key];
-    try {
-      const response = await fetch('https://api.dictionaryapi.dev/api/v2/entries/en/' + encodeURIComponent(key));
-      if (!response.ok) throw new Error('未找到');
-      const data = await response.json();
-      const first = Array.isArray(data) ? data[0] : null;
-      if (!first) throw new Error('未找到');
-      const phoneticObj = (first.phonetics || []).find(item => item.text || item.audio) || {};
-      const meanings = (first.meanings || []).map(meaning => ({
-        partOfSpeech: meaning.partOfSpeech || '',
-        definitions: (meaning.definitions || []).map(definition => ({ definition: definition.definition || '', example: definition.example || '' })),
-        synonyms: meaning.synonyms || []
-      }));
-      const synonyms = meanings.flatMap(meaning => meaning.synonyms || []).slice(0, 10);
-      state.dictionaryCache[key] = {
-        phonetic: phoneticObj.text || first.phonetic || '',
-        audio: phoneticObj.audio || '',
-        meanings, synonyms, fetchedAt: new Date().toISOString()
-      };
-      queueSave();
-    } catch (_) {
-      state.dictionaryCache[key] = state.dictionaryCache[key] || { mean: [], meanings: [], synonyms: [], unavailable: true };
-    }
-    return state.dictionaryCache[key];
   }
 
   async function openWordCard(word) {
@@ -479,48 +449,27 @@
     queueSave();
     currentWordDetail = key;
     openModal('单词详情', `<div id="wordCardBody">${wordCardHTML(word, !state.dictionaryCache[key])}</div>`, '<button class="btn" type="button" data-action="close-modal">关闭</button>');
-    playWordAudio(word).catch(() => {});
-    if (!state.dictionaryCache[key]) {
-      await enrichDictionary(word);
-      const body = $('#wordCardBody');
-      if (currentWordDetail === key && body) {
-        body.innerHTML = wordCardHTML(word, false);
-      }
-    }
+    if (wordAudioState(word).ready) playWordAudio(word).catch(() => {});
   }
 
   async function playWordAudio(word, remoteUrl = '') {
-    const direct = directCourseWord(word);
-    const path = direct ? audioPathFor(direct.id) : '';
-    const vocabularyPath = wordAudioPath(word);
+    const state = wordAudioState(word);
     try {
-      if (vocabularyPath) {
-        try {
-          await playAudioFiles([vocabularyPath], 0.9, 0);
-          return;
-        } catch (_) {}
-      }
-      if (path) {
-        await playAudioFiles([path], 0.9, 0);
-        return;
-      }
-      if (!remoteUrl) {
-        const dictionary = await enrichDictionary(word);
-        remoteUrl = dictionary && dictionary.audio ? dictionary.audio : '';
-      }
-      if (remoteUrl) {
-        const audio = new Audio(remoteUrl.startsWith('//') ? 'https:' + remoteUrl : remoteUrl);
+      if (!state.ready) throw new Error('读音准备中，暂时不能播放。');
+      if (state.url || remoteUrl) {
+        cancelSpeech();
+        const audio = new Audio((state.url || remoteUrl).startsWith('//') ? 'https:' + (state.url || remoteUrl) : (state.url || remoteUrl));
+        currentAudio = audio;
         audio.playbackRate = 0.9;
-        await audio.play();
+        try {
+          await audio.play();
+          await new Promise(resolve => audio.addEventListener('ended', resolve, { once: true }));
+        } finally {
+          if (currentAudio === audio) currentAudio = null;
+        }
         return;
       }
-      const occurrence = wordOccurrences(word).find(item => item.source === 'course' && item.audioId);
-      if (occurrence) {
-        await playAudioFiles([audioPathFor(occurrence.audioId)], Number(state.settings.defaultRate) || 0.9);
-        showToast('这个单词没有单独读音，已经播放它所在的整句。', 'success');
-        return;
-      }
-      throw new Error('这个单词的读音暂时没有准备好。');
+      if (state.path) await playAudioFiles([state.path], 0.9, 0);
     } catch (error) {
       showToast(error.message || '读音暂时无法播放。', 'error');
     }
@@ -1459,7 +1408,7 @@
     if (root) root.innerHTML = '';
   }
 
-  function setView(view) {
+  function setView(view, options = {}) {
     cancelSpeech();
     if (activeView === 'study' && view !== 'study') cancelSpeechAttempt();
     if (view === 'sentences') prepareSentenceView();
@@ -1478,6 +1427,42 @@
     render();
     if (view === 'study') scheduleStudyAutoplay();
     window.scrollTo({ top: 0, behavior: 'smooth' });
+    if (options.pushHistory !== false && window.history) {
+      const nextState = { app: true, view: activeView, more: activeMoreView };
+      const currentState = history.state;
+      const same = currentState && currentState.app && currentState.view === nextState.view && currentState.more === nextState.more;
+      if (options.replace || historyApplying || !currentState || !currentState.app || same) {
+        history.replaceState(nextState, '');
+      } else {
+        history.pushState(nextState, '');
+      }
+    }
+  }
+
+  function pushCurrentHistoryState() {
+    if (!window.history || historyApplying) return;
+    history.replaceState({ app: true, view: activeView, more: activeMoreView, reading: activeReadingId }, '');
+  }
+
+  function handlePopState(event) {
+    if (historyLocked) return;
+    historyLocked = true;
+    setTimeout(() => { historyLocked = false; }, 0);
+    const modalRoot = $('#modalRoot');
+    if (modalRoot && modalRoot.innerHTML) {
+      closeModal();
+      if (window.history) history.pushState({ app: true, view: activeView, more: activeMoreView, reading: activeReadingId }, '');
+      return;
+    }
+    const next = event.state && event.state.app ? event.state : { view: 'today', more: 'home', reading: '' };
+    activeMoreView = next.more || 'home';
+    activeReadingId = next.reading || '';
+    historyApplying = true;
+    try {
+      setView(next.view || 'today', { pushHistory: false });
+    } finally {
+      historyApplying = false;
+    }
   }
 
   function render() {
@@ -2694,15 +2679,21 @@
   function getOnlineSpeechConfig() {
     try {
       const config = JSON.parse(localStorage.getItem(SPEECH_CONFIG_KEY) || '{}');
-      return { key: String(config.key || '').trim(), region: String(config.region || '').trim().toLowerCase() };
+      return {
+        key: String(config.key || '').trim(), region: String(config.region || '').trim().toLowerCase(),
+        tested: Boolean(config.tested), lastTest: config.lastTest || '', lastError: config.lastError || ''
+      };
     } catch (_) {
       return { key: '', region: '' };
     }
   }
 
-  function saveOnlineSpeechConfig(key, region) {
+  function saveOnlineSpeechConfig(key, region, patch = {}) {
     try {
-      localStorage.setItem(SPEECH_CONFIG_KEY, JSON.stringify({ key: String(key || '').trim(), region: String(region || '').trim().toLowerCase() }));
+      const current = getOnlineSpeechConfig();
+      localStorage.setItem(SPEECH_CONFIG_KEY, JSON.stringify(Object.assign({}, current, {
+        key: String(key || '').trim(), region: String(region || '').trim().toLowerCase()
+      }, patch)));
     } catch (_) {}
   }
 
@@ -2802,9 +2793,35 @@
     };
   }
 
+  async function probeOnlineSpeechConfig(config) {
+    const endpoint = `https://${config.region}.stt.speech.microsoft.com/speech/recognition/conversation/cognitiveservices/v1?language=en-US&format=detailed`;
+    const testItem = { en: 'This is a short test.' };
+    const wav = encodePcmWav(new Float32Array(8000), 16000);
+    let response;
+    try {
+      response = await fetch(endpoint, {
+        method: 'POST',
+        headers: {
+          'Ocp-Apim-Subscription-Key': config.key,
+          'Content-Type': 'audio/wav; codecs=audio/pcm; samplerate=16000',
+          'Pronunciation-Assessment': encodeAssessmentHeader(testItem)
+        },
+        body: wav
+      });
+    } catch (_) {
+      throw new Error('无法连接评分服务，请检查网络或稍后再试。');
+    }
+    if (response.status === 401) throw new Error('密钥无效，请重新复制“密钥1”。');
+    if (response.status === 403) throw new Error('密钥没有语音服务权限，请检查资源和订阅。');
+    if (response.status === 404) throw new Error('服务区域填写错误，请检查区域代码。');
+    if (response.status === 429) throw new Error('评分额度或请求次数已用完。');
+    if (!response.ok) throw new Error(`评分服务返回错误（${response.status}）。`);
+    return true;
+  }
+
   async function startOnlineSpeechAssessment(attempt) {
     const config = getOnlineSpeechConfig();
-    if (!config.key || !config.region || !attempt.audioBlob) return false;
+    if (!config.key || !config.region || !config.tested || !attempt.audioBlob) return false;
     attempt.cloudStatus = 'scoring';
     attempt.cloudError = '';
     render();
@@ -2870,7 +2887,7 @@
       return;
     }
     const onlineConfig = getOnlineSpeechConfig();
-    if (attempt.audioBlob && onlineConfig.key && onlineConfig.region) {
+    if (attempt.audioBlob && onlineConfig.key && onlineConfig.region && onlineConfig.tested) {
       render();
       startOnlineSpeechAssessment(attempt);
       return;
@@ -3280,12 +3297,14 @@
       return matchesQuery && matchesDeck;
     });
     const labels = { reviewing: '复习中', upcoming: '即将学习', custom: '我添加的词', unstarted: '未开始', seen: '查过', learning: '正在学', known: '已认识', favorite: '收藏' };
+    const readyWordAudio = (VOCABULARY.items || []).filter(item => audioManifest.files.includes(item.audio)).length;
     return `
       <div class="view">
         ${pageHeader('Wordbook · 词库', '你的 3323 个词都在这里', `复习中 ${VOCABULARY.groups && VOCABULARY.groups[0] ? VOCABULARY.groups[0].count : 0} 词 · 即将学习 ${VOCABULARY.groups && VOCABULARY.groups[1] ? VOCABULARY.groups[1].count : 0} 词。点击单词立即查看释义并播放。`, '<button class="btn btn-small btn-secondary" type="button" data-action="more-home">返回更多</button>')}
         <div class="filter-chips">
           ${[['all','全部'],['reviewing','复习中'],['upcoming','即将学习'],['learning','正在学'],['known','已认识']].map(item => `<button type="button" class="${vocabularyDeckFilter === item[0] ? 'active' : ''}" data-action="filter-vocabulary" data-filter="${item[0]}">${item[1]}</button>`).join('')}
         </div>
+        <div class="notice ${readyWordAudio === VOCABULARY.total ? 'success' : ''}"><span>♪</span><div><strong>声音包：${readyWordAudio}/${VOCABULARY.total} 个单词已准备</strong>${readyWordAudio === VOCABULARY.total ? '全部单词都可以点击发音。' : '未准备的词会显示“读音准备中”，不会出现无反应按钮。'}</div></div>
         <section class="card card-body">
           <label class="field-label">补充导入其他单词<textarea class="text-area" id="wordbookImport" style="min-height:90px" placeholder="每行一个单词；也可以粘贴：单词, 释义"></textarea></label>
           <button class="btn" type="button" data-action="import-wordbook">导入单词</button>
@@ -3467,6 +3486,14 @@
     if (activeView !== 'study') return;
     const item = currentStudyItem();
     if (!item || item.source !== 'course' || !item.audioId) return;
+    const queue = studyQueue();
+    const currentIndex = queue.findIndex(candidate => candidate.key === item.key);
+    const nextItem = currentIndex >= 0 ? queue[currentIndex + 1] : null;
+    if (nextItem && nextItem.source === 'course' && nextItem.audioId) {
+      const nextAudio = new Audio();
+      nextAudio.preload = 'auto';
+      nextAudio.src = audioPathFor(nextItem.audioId);
+    }
     studyAutoTimer = setTimeout(() => playStudyFull(false), 160);
   }
 
@@ -3638,17 +3665,23 @@
             </label>
           </section>
           <section class="card setting-group">
-            <h3>现场发音评分</h3>
-            <p>录音先保存在本机；点击评分后才会发送当前录音并返回分数。密钥不会写入公开代码或学习备份。</p>
-            <div class="voice-status ${speechConfig.key && speechConfig.region ? 'ok' : 'bad'}">
-              <strong>${speechConfig.key && speechConfig.region ? '现场评分已配置' : '尚未配置现场评分'}</strong><br>
-              ${speechConfig.key && speechConfig.region ? '录音结束后会立即请求在线评分。' : '未配置时仍可录音和回放，但不会生成真实分数。'}
+            <h3>现场评分设置向导</h3>
+            <p>录音先保存在本机；只有你点击评分时，当前录音才发送到 Microsoft Azure 并返回分数。</p>
+            <ol class="setup-steps">
+              <li><strong>登录微软账号</strong><br>打开 <a href="https://portal.azure.com/" target="_blank" rel="noopener">Azure 门户</a>。已有微软账号直接登录；没有账号按页面提示注册。</li>
+              <li><strong>创建语音服务</strong><br>打开 <a href="https://portal.azure.com/#create/Microsoft.CognitiveServicesSpeechServices" target="_blank" rel="noopener">创建语音服务</a>，创建资源组，区域选 <code>eastasia</code>；有免费 F0 档就选 F0，并设置费用提醒。</li>
+              <li><strong>复制两项信息</strong><br>部署完成后进入资源页面，打开“密钥和终结点”，复制“密钥1”；区域填 <code>eastasia</code>，不要填完整网址。</li>
+              <li><strong>保存并测试</strong><br>把密钥和区域填到下面，点击“保存并测试”。测试成功后再开始评分。</li>
+            </ol>
+            <div class="voice-status ${speechConfig.key && speechConfig.region && speechConfig.tested ? 'ok' : 'bad'}">
+              <strong>${!speechConfig.key || !speechConfig.region ? '尚未配置现场评分' : speechConfig.tested ? '现场评分测试成功' : '已配置但尚未测试'}</strong><br>
+              ${speechConfig.tested ? '录音结束后会立即请求在线评分。' : speechConfig.lastError ? escapeHTML(speechConfig.lastError) : '先保存配置，再点击“保存并测试”确认真实可用。'}
             </div>
             <label class="field-label">评分密钥<input class="text-input" id="speechScoreKey" type="password" autocomplete="off" value="${escapeHTML(speechConfig.key)}"></label>
             <label class="field-label">服务区域<input class="text-input" id="speechScoreRegion" autocomplete="off" placeholder="例如 eastasia" value="${escapeHTML(speechConfig.region)}"></label>
             <div class="button-row">
-              <button class="btn btn-small" type="button" data-action="save-speech-config">保存评分配置</button>
-              <button class="btn btn-small btn-secondary" type="button" data-action="test-speech-config">检查配置</button>
+              <button class="btn btn-small" type="button" data-action="save-speech-config">保存配置</button>
+              <button class="btn btn-small btn-secondary" type="button" data-action="test-speech-config">保存并测试</button>
             </div>
           </section>
           <section class="card setting-group">
@@ -4374,7 +4407,12 @@
     }
     if (action === 'toggle-task') { toggleTask(target.dataset.date, target.dataset.task); return; }
     if (action === 'home-continue') { setView('study'); return; }
-    if (action === 'go-home') { cancelSpeech(); setView('today'); return; }
+    if (action === 'go-home') {
+      cancelSpeech();
+      if (history.state && history.state.app && history.state.view !== 'today') history.back();
+      else setView('today', { replace: true });
+      return;
+    }
     if (action === 'open-task') { closeModal(); setView(target.dataset.target || 'today'); return; }
     if (action === 'lookup-word') { await openWordCard(target.dataset.word || ''); return; }
     if (action === 'play-word-audio') { await playWordAudio(target.dataset.word || '', target.dataset.url || ''); return; }
@@ -4414,7 +4452,11 @@
       setView('more');
       return;
     }
-    if (action === 'more-home') { activeMoreView = 'home'; render(); return; }
+    if (action === 'more-home') {
+      if (history.state && history.state.app && history.state.more && history.state.more !== 'home') history.back();
+      else { activeMoreView = 'home'; render(); }
+      return;
+    }
     if (action === 'import-wordbook') {
       const input = $('#wordbookImport');
       const result = importWordbookText(input ? input.value : '');
@@ -4516,9 +4558,23 @@
         showToast('请填写评分密钥和正确的服务区域。', 'error');
         return;
       }
-      saveOnlineSpeechConfig(key, region);
+      if (action === 'save-speech-config') {
+        saveOnlineSpeechConfig(key, region, { tested: false, lastError: '' });
+        render();
+        showToast('配置已保存。请再点击“保存并测试”确认真实可用。', 'success');
+        return;
+      }
+      saveOnlineSpeechConfig(key, region, { tested: false, lastError: '' });
+      showToast('正在连接评分服务进行测试…', '');
+      try {
+        await probeOnlineSpeechConfig({ key, region });
+        saveOnlineSpeechConfig(key, region, { tested: true, lastTest: new Date().toISOString(), lastError: '' });
+        showToast('评分服务测试成功，现场评分已经可用。', 'success');
+      } catch (error) {
+        saveOnlineSpeechConfig(key, region, { tested: false, lastError: error.message || '评分服务测试失败。' });
+        showToast(error.message || '评分服务测试失败。', 'error');
+      }
       render();
-      showToast('现场评分已经配置，录音结束后会自动评分。', 'success');
       return;
     }
     if (action === 'set-speech-rate') { state.preferences.speechRate = Number(target.dataset.rate) || 0.8; queueSave(); render(); return; }
@@ -4573,10 +4629,20 @@
       activeReadingId = id;
       queueSave();
       render();
+      if (window.history) history.pushState({ app: true, view: 'reading', more: activeMoreView, reading: id }, '');
       return;
     }
-    if (action === 'open-reading') { activeReadingId = target.dataset.id || ''; render(); return; }
-    if (action === 'close-reading') { activeReadingId = ''; render(); return; }
+    if (action === 'open-reading') {
+      activeReadingId = target.dataset.id || '';
+      render();
+      if (window.history) history.pushState({ app: true, view: 'reading', more: activeMoreView, reading: activeReadingId }, '');
+      return;
+    }
+    if (action === 'close-reading') {
+      if (history.state && history.state.app && history.state.reading) history.back();
+      else { activeReadingId = ''; render(); }
+      return;
+    }
     if (action === 'mark-reading-hard') {
       const key = 'reading:' + target.dataset.reading + ':' + target.dataset.index;
       saveAnnotation(key, { favorite: !getAnnotation(key).favorite, difficulty: getAnnotation(key).favorite ? 'medium' : 'hard' });
@@ -5226,6 +5292,45 @@
       return '页面 / 句子 / 任务 / 草稿全部恢复';
     });
 
+    await record('系统返回一次只退一层且词卡返回不离开当前句', async () => {
+      activeView = 'today';
+      activeMoreView = 'home';
+      history.replaceState({ app: true, view: 'today', more: 'home', reading: '' }, '');
+      setView('study');
+      assert(history.state.view === 'study', '进入学习没有写一条历史');
+      openModal('词卡测试', '<p>词义</p>', '');
+      handlePopState({ state: { app: true, view: 'today', more: 'home', reading: '' } });
+      assert(activeView === 'study', '关闭词卡时错误离开了当前句');
+      assert(!$('#modalRoot').innerHTML, '返回没有关闭词卡');
+      assert(history.state.view === 'study', '关闭词卡后没有保住当前页面历史');
+      await new Promise(resolve => setTimeout(resolve, 10));
+      handlePopState({ state: { app: true, view: 'today', more: 'home', reading: '' } });
+      assert(activeView === 'today', '第二次返回没有只退到首页');
+      return '词卡返回留在原句 · 下一次返回才到首页';
+    });
+
+    await record('评分配置错误能区分密钥、权限、额度和网络', async () => {
+      const originalFetch = window.fetch;
+      const cases = [
+        [401, '密钥无效'], [403, '没有语音服务权限'], [429, '额度']
+      ];
+      try {
+        for (const item of cases) {
+          window.fetch = async () => ({ ok: false, status: item[0], json: async () => ({}) });
+          let message = '';
+          try { await probeOnlineSpeechConfig({ key: 'test-key', region: 'eastasia' }); } catch (error) { message = error.message; }
+          assert(message.includes(item[1]), `${item[0]} 错误提示不正确：${message}`);
+        }
+        window.fetch = async () => { throw new TypeError('network'); };
+        let networkMessage = '';
+        try { await probeOnlineSpeechConfig({ key: 'test-key', region: 'eastasia' }); } catch (error) { networkMessage = error.message; }
+        assert(networkMessage.includes('无法连接'), '断网提示不正确');
+        return '401 / 403 / 429 / 断网均有明确说明';
+      } finally {
+        window.fetch = originalFetch;
+      }
+    });
+
     await record('任意句子单词可查看词卡并包含课程释义', async () => {
       const word = 'usually';
       const html = wordCardHTML(word, false);
@@ -5245,7 +5350,13 @@
       const slice = lookupVocabulary('slices');
       assert(slice && slice.entry.word === 'slice', '词形 slices 没有回到 slice');
       assert(slice.entry.audio.endsWith('.mp3'), '词库条目没有音频路径');
-      assert(wordCardHTML('slice', false).includes(slice.entry.meaning), '本地词卡没有显示 PDF 释义');
+      const originalFiles = audioManifest.files;
+      audioManifest.files = audioManifest.files.concat([slice.entry.audio]);
+      const card = wordCardHTML('slice', false);
+      audioManifest.files = originalFiles;
+      assert(card.includes(slice.entry.meaning), '本地词卡没有显示 PDF 释义');
+      assert(card.includes('听读音'), '声音已准备时词卡没有开放播放');
+      assert(!card.includes('近义词') && !card.includes('dictionary-sense'), '精简词卡仍包含近义词或联网英文解释');
       return '复习中 2063 · 即将学习 1260 · slices → slice';
     });
 
@@ -5529,6 +5640,7 @@
       if (event.key === 'Escape') closeModal();
       handleWordKeydown(event);
     });
+    window.addEventListener('popstate', handlePopState);
     document.addEventListener('focusin', event => {
       if (event.target.matches('[data-word-input]') && !event.target.readOnly) setTimeout(() => event.target.select(), 0);
     });
@@ -5585,6 +5697,12 @@
     const initialNavView = activeView === 'listening' || activeView === 'sentences' ? 'study'
       : ['errors', 'records', 'settings'].includes(activeView) ? 'more' : activeView;
     $$('.nav-button').forEach(button => button.classList.toggle('active', button.dataset.view === initialNavView));
+    if (window.history) {
+      history.replaceState({ app: true, view: 'today', more: 'home', reading: '' }, '');
+      if (activeView !== 'today' || activeMoreView !== 'home' || activeReadingId) {
+        history.pushState({ app: true, view: activeView, more: activeMoreView, reading: activeReadingId }, '');
+      }
+    }
     render();
     if (activeView === 'study') scheduleStudyAutoplay();
     await registerServiceWorker();
