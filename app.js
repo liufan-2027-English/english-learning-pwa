@@ -1,12 +1,13 @@
 (function () {
   'use strict';
 
-  const APP_VERSION = '3.1.3';
+  const APP_VERSION = '3.2.0';
   const SCHEMA_VERSION = 1;
   const DB_NAME = 'englishStudioDB';
   const DB_VERSION = 1;
   const DATA = window.ENGLISH_STUDIO_DATA;
   const DAILY_SENTENCES = window.ENGLISH_STUDIO_DAILY_SENTENCES || { items: [] };
+  const VOCABULARY = window.ENGLISH_STUDIO_VOCABULARY || { items: [] };
   const $ = (selector, root = document) => root.querySelector(selector);
   const $$ = (selector, root = document) => Array.from(root.querySelectorAll(selector));
 
@@ -39,11 +40,13 @@
   let mediaRecorder = null;
   let mediaStream = null;
   let mediaChunks = [];
+  let vocabularyIndex = null;
   let reviewFlipped = false;
   let activeReviewKey = '';
   let reviewSessionKeys = [];
   let moreSearch = '';
   let searchFilter = '';
+  let vocabularyDeckFilter = 'all';
   let studyLoop = false;
   let audioUnlocked = false;
   let studyPlayBlocked = false;
@@ -53,6 +56,7 @@
 
   const FALLBACK_KEY = 'englishStudioFallbackState';
   const CHECKPOINT_KEY = 'englishStudioResumeCheckpointV1';
+  const SPEECH_CONFIG_KEY = 'englishStudioOnlineScoringConfigV1';
   const REVIEW_STEPS = [1, 3, 7, 14, 30];
   const LEVEL_ORDER = ['L1', 'L2', 'L3', 'L4'];
 
@@ -319,16 +323,66 @@
       .sort((a, b) => (a.due || '').localeCompare(b.due || ''));
   }
 
+  function wordLookupKey(word) {
+    return String(word || '').normalize('NFKC').replace(/[’]/g, "'").toLowerCase().replace(/^[^a-z0-9'’]+|[^a-z0-9'’]+$/g, '').trim();
+  }
+
+  function ensureVocabularyIndex() {
+    if (vocabularyIndex) return vocabularyIndex;
+    vocabularyIndex = new Map();
+    (VOCABULARY.items || []).forEach(entry => {
+      const key = wordLookupKey(entry.normalized || entry.word);
+      if (key) vocabularyIndex.set(key, entry);
+    });
+    return vocabularyIndex;
+  }
+
+  function wordLemmaCandidates(word) {
+    const key = wordLookupKey(word);
+    const candidates = [key];
+    const irregular = {
+      was: 'be', were: 'be', been: 'be', went: 'go', gone: 'go', did: 'do', done: 'do',
+      had: 'have', made: 'make', took: 'take', taken: 'take', came: 'come', saw: 'see', seen: 'see',
+      found: 'find', gave: 'give', given: 'give', thought: 'think', brought: 'bring', bought: 'buy',
+      people: 'person', children: 'child', men: 'man', women: 'woman'
+    };
+    if (irregular[key]) candidates.push(irregular[key]);
+    if (key.endsWith('ies')) candidates.push(key.slice(0, -3) + 'y');
+    if (key.endsWith('ied')) candidates.push(key.slice(0, -3) + 'y');
+    if (key.endsWith('ing')) {
+      candidates.push(key.slice(0, -3), key.slice(0, -3) + 'e');
+      if (key.length > 4 && key[key.length - 4] === key[key.length - 5]) candidates.push(key.slice(0, -4));
+    }
+    if (key.endsWith('ed')) candidates.push(key.slice(0, -2), key.slice(0, -1));
+    if (key.endsWith('es')) candidates.push(key.slice(0, -2), key.slice(0, -1));
+    if (key.endsWith('s')) candidates.push(key.slice(0, -1));
+    return Array.from(new Set(candidates.filter(Boolean)));
+  }
+
+  function lookupVocabulary(word) {
+    const index = ensureVocabularyIndex();
+    const candidates = wordLemmaCandidates(word);
+    for (const candidate of candidates) {
+      if (index.has(candidate)) return { entry: index.get(candidate), matchedKey: candidate, exact: candidate === candidates[0] };
+    }
+    return null;
+  }
+
+  function wordAudioPath(word) {
+    const local = lookupVocabulary(word);
+    return local && local.entry.audio ? local.entry.audio : '';
+  }
+
   function wordOccurrences(word) {
-    const target = normalizeWord(word);
+    const target = wordLookupKey(word);
     if (!target) return [];
-    return unifiedSentences().filter(item => wordTokens(item).some(token => normalizeWord(token.target) === target)).slice(0, 8);
+    return unifiedSentences().filter(item => wordTokens(item).some(token => wordLookupKey(token.target) === target)).slice(0, 8);
   }
 
   function directCourseWord(word) {
-    const target = normalizeWord(word);
+    const target = wordLookupKey(word);
     return DATA.levels.flatMap(level => level.units.flatMap(unit => unit.items))
-      .find(item => normalizeWord(item.en) === target) || null;
+      .find(item => wordLookupKey(item.en) === target) || null;
   }
 
   function sentenceTextHTML(text, action = 'lookup-word') {
@@ -345,15 +399,16 @@
       <section class="dictionary-sense">
         <strong>${escapeHTML(group.partOfSpeech || '释义')}</strong>
         <ol>${(group.definitions || []).slice(0, 4).map(definition => `
-          <li>${escapeHTML(definition.definition || '')}${definition.example ? `<small>例：${escapeHTML(definition.example)}</small>` : ''}</li>`).join('')}</ol>
+          <li>${escapeHTML(definition.definition || '')}</li>`).join('')}</ol>
       </section>`).join('');
   }
 
   function wordCardHTML(word, loading = false) {
-    const key = normalizeWord(word);
+    const key = wordLookupKey(word);
     const saved = state.wordbook[key];
     const annotation = saved || { status: 'seen', note: '', source: 'lookup' };
     const direct = directCourseWord(word);
+    const local = lookupVocabulary(word);
     const cache = state.dictionaryCache[key];
     const occurrences = wordOccurrences(word);
     const phonetic = cache && cache.phonetic ? cache.phonetic : '';
@@ -365,11 +420,12 @@
           <div><h3>${escapeHTML(word)}</h3>${phonetic ? `<p class="word-phonetic">${escapeHTML(phonetic)}</p>` : ''}</div>
           <button class="btn btn-small btn-secondary" type="button" data-action="play-word-audio" data-word="${escapeHTML(word)}" data-url="${escapeHTML(audio)}">听读音</button>
         </div>
-        ${direct ? `<div class="word-primary-meaning"><span>课程释义</span><strong>${escapeHTML(direct.zh)}</strong></div>` : ''}
+        ${local ? `<div class="word-primary-meaning wordbook-primary"><span>词书释义</span><strong>${escapeHTML(local.entry.meaning)}</strong></div><p class="word-source">${escapeHTML((VOCABULARY.groups || []).find(group => group.id === local.entry.group)?.label || '')} · 第 ${local.entry.order} 词${local.exact ? '' : ` · 词形 ${escapeHTML(word)} → ${escapeHTML(local.entry.word)}`}</p>` : ''}
+        ${direct && !local ? `<div class="word-primary-meaning"><span>课程释义</span><strong>${escapeHTML(direct.zh)}</strong></div>` : ''}
         ${dictionarySummary(cache)}
         ${loading ? '<p class="section-description">正在补充更多解释…</p>' : ''}
         ${synonyms.length ? `<p class="word-synonyms"><strong>近义词：</strong>${synonyms.map(escapeHTML).join(' · ')}</p>` : ''}
-        ${occurrences.length ? `<section class="word-occurrences"><h4>课程里怎么用</h4>${occurrences.map(item => `<div><p>${sentenceTextHTML(item.en)}</p><small>${escapeHTML(item.zh)}</small></div>`).join('')}</section>` : ''}
+        ${occurrences.length ? `<section class="word-occurrences"><h4>带声音的例句</h4>${occurrences.map(item => `<div><p>${sentenceTextHTML(item.en)}</p><small>${escapeHTML(item.zh)}</small>${item.source === 'course' ? `<button class="example-play" type="button" data-action="play-example-audio" data-item="${escapeHTML(item.audioId || item.id)}">▶ 播放例句</button>` : ''}</div>`).join('')}</section>` : ''}
         <label class="field-label">我的笔记<textarea class="text-area" id="wordCardNote" style="min-height:90px" placeholder="搭配、易错点、自己的记忆方法">${escapeHTML(annotation.note || '')}</textarea></label>
         <div class="button-row">
           <button class="btn btn-small ${annotation.status === 'learning' ? '' : 'btn-secondary'}" type="button" data-action="save-word-status" data-word="${escapeHTML(word)}" data-status="learning" data-note-id="wordCardNote">正在学</button>
@@ -408,7 +464,7 @@
   }
 
   async function openWordCard(word) {
-    const key = normalizeWord(word);
+    const key = wordLookupKey(word);
     if (!key) return;
     if (!state.wordbook[key]) {
       state.wordbook[key] = {
@@ -422,11 +478,13 @@
     state.wordHistory = state.wordHistory.slice(0, 120);
     queueSave();
     currentWordDetail = key;
-    openModal('单词详情', wordCardHTML(word, !state.dictionaryCache[key]), '<button class="btn" type="button" data-action="close-modal">关闭</button>');
+    openModal('单词详情', `<div id="wordCardBody">${wordCardHTML(word, !state.dictionaryCache[key])}</div>`, '<button class="btn" type="button" data-action="close-modal">关闭</button>');
+    playWordAudio(word).catch(() => {});
     if (!state.dictionaryCache[key]) {
       await enrichDictionary(word);
-      if (currentWordDetail === key && $('#modalRoot') && $('#modalRoot').innerHTML) {
-        openModal('单词详情', wordCardHTML(word, false), '<button class="btn" type="button" data-action="close-modal">关闭</button>');
+      const body = $('#wordCardBody');
+      if (currentWordDetail === key && body) {
+        body.innerHTML = wordCardHTML(word, false);
       }
     }
   }
@@ -434,9 +492,16 @@
   async function playWordAudio(word, remoteUrl = '') {
     const direct = directCourseWord(word);
     const path = direct ? audioPathFor(direct.id) : '';
+    const vocabularyPath = wordAudioPath(word);
     try {
+      if (vocabularyPath) {
+        try {
+          await playAudioFiles([vocabularyPath], 0.9, 0);
+          return;
+        } catch (_) {}
+      }
       if (path) {
-        await playAudioFiles([path], Number(state.settings.defaultRate) || 0.9);
+        await playAudioFiles([path], 0.9, 0);
         return;
       }
       if (!remoteUrl) {
@@ -2606,6 +2671,12 @@
     const attempt = state.speechAttempts.slice().reverse().find(entry => entry.itemKey === item.key);
     const currentAudio = speechAttempt.itemKey === item.key && speechAttempt.audioUrl ? speechAttempt.audioUrl : '';
     const audioHTML = currentAudio ? `<div class="speech-playback"><audio controls src="${escapeHTML(currentAudio)}"></audio><small>我的录音${speechAttempt.audioBlobSize ? ` · ${Math.round(speechAttempt.audioBlobSize / 1024)} KB` : ''}</small></div>` : '';
+    if (speechAttempt.itemKey === item.key && speechAttempt.cloudStatus === 'scoring') {
+      return `<div class="speech-result">${audioHTML}<p class="speech-scoring">正在现场评分，请稍候…</p></div>`;
+    }
+    if (speechAttempt.itemKey === item.key && speechAttempt.cloudStatus === 'error') {
+      return `<div class="speech-result">${audioHTML}<p class="feedback wrong">${escapeHTML(speechAttempt.cloudError || '现场评分失败。')}</p><button class="btn btn-small btn-secondary" type="button" data-action="retry-online-score">重新评分</button></div>`;
+    }
     if (!attempt) {
       return audioHTML ? `<div class="speech-result">${audioHTML}<p>这次录音已保存，可以回放；浏览器没有返回可评分的文字。</p></div>` : '';
     }
@@ -2618,6 +2689,151 @@
         <ul>${(attempt.feedback || []).map(note => `<li>${escapeHTML(note)}</li>`).join('')}</ul>
         <small>${escapeHTML((attempt.at || '').slice(0, 16).replace('T', ' '))}</small>
       </div>`;
+  }
+
+  function getOnlineSpeechConfig() {
+    try {
+      const config = JSON.parse(localStorage.getItem(SPEECH_CONFIG_KEY) || '{}');
+      return { key: String(config.key || '').trim(), region: String(config.region || '').trim().toLowerCase() };
+    } catch (_) {
+      return { key: '', region: '' };
+    }
+  }
+
+  function saveOnlineSpeechConfig(key, region) {
+    try {
+      localStorage.setItem(SPEECH_CONFIG_KEY, JSON.stringify({ key: String(key || '').trim(), region: String(region || '').trim().toLowerCase() }));
+    } catch (_) {}
+  }
+
+  function encodePcmWav(samples, sampleRate) {
+    const buffer = new ArrayBuffer(44 + samples.length * 2);
+    const view = new DataView(buffer);
+    const writeText = (offset, text) => { for (let index = 0; index < text.length; index += 1) view.setUint8(offset + index, text.charCodeAt(index)); };
+    writeText(0, 'RIFF');
+    view.setUint32(4, 36 + samples.length * 2, true);
+    writeText(8, 'WAVE');
+    writeText(12, 'fmt ');
+    view.setUint32(16, 16, true);
+    view.setUint16(20, 1, true);
+    view.setUint16(22, 1, true);
+    view.setUint32(24, sampleRate, true);
+    view.setUint32(28, sampleRate * 2, true);
+    view.setUint16(32, 2, true);
+    view.setUint16(34, 16, true);
+    writeText(36, 'data');
+    view.setUint32(40, samples.length * 2, true);
+    let offset = 44;
+    for (let index = 0; index < samples.length; index += 1) {
+      const sample = Math.max(-1, Math.min(1, samples[index]));
+      view.setInt16(offset, sample < 0 ? sample * 0x8000 : sample * 0x7fff, true);
+      offset += 2;
+    }
+    return new Blob([buffer], { type: 'audio/wav' });
+  }
+
+  async function convertBlobToWav16k(blob) {
+    const AudioContextClass = window.AudioContext || window.webkitAudioContext;
+    const OfflineContextClass = window.OfflineAudioContext || window.webkitOfflineAudioContext;
+    if (!AudioContextClass || !OfflineContextClass) throw new Error('当前浏览器不能转换评分音频。');
+    const context = new AudioContextClass();
+    const decoded = await context.decodeAudioData(await blob.arrayBuffer());
+    try { await context.close(); } catch (_) {}
+    const targetRate = 16000;
+    const frames = Math.max(1, Math.ceil(decoded.duration * targetRate));
+    const offline = new OfflineContextClass(1, frames, targetRate);
+    const source = offline.createBufferSource();
+    source.buffer = decoded;
+    source.connect(offline.destination);
+    source.start(0);
+    const rendered = await offline.startRendering();
+    return encodePcmWav(rendered.getChannelData(0), targetRate);
+  }
+
+  function encodeAssessmentHeader(item) {
+    const payload = {
+      ReferenceText: item.en, GradingSystem: 'HundredMark', Granularity: 'Phoneme',
+      Dimension: 'Comprehensive', EnableMiscue: true
+    };
+    const bytes = new TextEncoder().encode(JSON.stringify(payload));
+    let binary = '';
+    bytes.forEach(byte => { binary += String.fromCharCode(byte); });
+    return btoa(binary);
+  }
+
+  async function requestOnlinePronunciationScore(item, wavBlob, config) {
+    const endpoint = `https://${config.region}.stt.speech.microsoft.com/speech/recognition/conversation/cognitiveservices/v1?language=en-US&format=detailed`;
+    const response = await fetch(endpoint, {
+      method: 'POST',
+      headers: {
+        'Ocp-Apim-Subscription-Key': config.key,
+        'Content-Type': 'audio/wav; codecs=audio/pcm; samplerate=16000',
+        'Pronunciation-Assessment': encodeAssessmentHeader(item)
+      },
+      body: wavBlob
+    });
+    if (!response.ok) throw new Error(response.status === 401 || response.status === 403 ? '评分密钥无效或无权使用。' : `评分服务暂时不可用（${response.status}）。`);
+    const data = await response.json();
+    const best = data.NBest && data.NBest[0] ? data.NBest[0] : null;
+    if (!best) throw new Error('评分服务没有返回可用结果，请重录一次。');
+    const assessment = best.PronunciationAssessment || {};
+    const words = (best.Words || []).map(word => {
+      const wa = word.PronunciationAssessment || {};
+      return {
+        word: word.Word || '', correct: Number(wa.AccuracyScore || 0) >= 60,
+        accuracy: Number(wa.AccuracyScore || 0), errorType: wa.ErrorType || 'None',
+        phonemes: (word.Phonemes || []).map(phoneme => ({ phoneme: phoneme.Phoneme, score: Number(phoneme.PronunciationAssessment && phoneme.PronunciationAssessment.AccuracyScore || 0) }))
+      };
+    });
+    const lowWords = words.filter(word => !word.correct || word.errorType === 'Omission' || word.errorType === 'Mispronunciation');
+    const feedback = [
+      `准确度 ${Math.round(assessment.AccuracyScore || 0)}，流利度 ${Math.round(assessment.FluencyScore || 0)}，完整度 ${Math.round(assessment.CompletenessScore || 0)}。`,
+      lowWords.length ? `需要重点改善：${lowWords.slice(0, 5).map(word => `${word.word}（${Math.round(word.accuracy)}分${word.errorType !== 'None' ? '，' + word.errorType : ''}）`).join('、')}。` : '每个词都被识别为基本正确，可以继续练习语调和自然停顿。',
+      Number(assessment.FluencyScore || 0) < 70 ? '停顿或节奏还不够稳定，可以先分短语慢读，再把短语连起来。' : '句间节奏比较稳定，继续注意重读实词和句末降调。'
+    ];
+    return {
+      transcript: data.DisplayText || best.Display || '',
+      score: Math.round(Number(assessment.PronScore != null ? assessment.PronScore : assessment.AccuracyScore) || 0),
+      accuracy: Math.round(Number(assessment.AccuracyScore || 0)),
+      fluency: Math.round(Number(assessment.FluencyScore || 0)),
+      completeness: Math.round(Number(assessment.CompletenessScore || 0)),
+      prosody: assessment.ProsodyScore != null ? Math.round(Number(assessment.ProsodyScore)) : null,
+      wordResults: words, feedback
+    };
+  }
+
+  async function startOnlineSpeechAssessment(attempt) {
+    const config = getOnlineSpeechConfig();
+    if (!config.key || !config.region || !attempt.audioBlob) return false;
+    attempt.cloudStatus = 'scoring';
+    attempt.cloudError = '';
+    render();
+    try {
+      const wav = await convertBlobToWav16k(attempt.audioBlob);
+      const result = await requestOnlinePronunciationScore(attempt.item, wav, config);
+      state.speechAttempts.push({
+        id: randomId('speech'), itemKey: attempt.item.key, transcript: result.transcript,
+        duration: Math.max(0, Date.now() - attempt.startedAt), score: result.score,
+        accuracy: result.accuracy, fluency: result.fluency, completeness: result.completeness,
+        prosody: result.prosody, wordResults: result.wordResults, feedback: result.feedback,
+        provider: 'online', at: new Date().toISOString()
+      });
+      state.speechAttempts = state.speechAttempts.slice(-150);
+      const review = ensureReviewCard(attempt.item, 'speaking', attempt.item.source);
+      review.wrongCount = (review.wrongCount || 0) + (result.score < 80 ? 1 : 0);
+      review.correctCount = (review.correctCount || 0) + (result.score >= 80 ? 1 : 0);
+      attempt.cloudStatus = 'done';
+      attempt.cloudError = '';
+      queueSave();
+      forceSaveProgress();
+      render();
+      return true;
+    } catch (error) {
+      attempt.cloudStatus = 'error';
+      attempt.cloudError = error && error.message ? error.message : '现场评分失败。';
+      render();
+      return false;
+    }
   }
 
   function speechRecognitionAvailable() {
@@ -2651,6 +2867,12 @@
     releaseMediaCapture();
     if (attempt.cancelled) {
       render();
+      return;
+    }
+    const onlineConfig = getOnlineSpeechConfig();
+    if (attempt.audioBlob && onlineConfig.key && onlineConfig.region) {
+      render();
+      startOnlineSpeechAssessment(attempt);
       return;
     }
     const transcript = String(attempt.transcript || '').trim();
@@ -2751,6 +2973,7 @@
     };
     mediaRecorder.onstop = () => {
       const blob = new Blob(mediaChunks, { type: attempt.mediaMime || 'audio/webm' });
+      attempt.audioBlob = blob;
       attempt.audioBlobSize = blob.size;
       attempt.audioUrl = blob.size ? URL.createObjectURL(blob) : '';
       attempt.mediaReady = true;
@@ -3023,27 +3246,60 @@
     return Array.from(map.values());
   }
 
+  function vocabularyDisplayEntries() {
+    const entries = (VOCABULARY.items || []).map(entry => {
+      const key = wordLookupKey(entry.normalized || entry.word);
+      const progress = state.wordbook[key] || {};
+      return {
+        word: entry.word, key, meaning: entry.meaning, group: entry.group,
+        order: entry.order, audio: entry.audio, custom: false,
+        status: progress.status || 'unstarted', note: progress.note || ''
+      };
+    });
+    Object.values(state.wordbook).forEach(item => {
+      const key = wordLookupKey(item.word);
+      if (key && !entries.some(entry => entry.key === key)) {
+        entries.push({
+          word: item.word, key, meaning: item.note || '', group: 'custom', order: 99999,
+          audio: '', custom: true, status: item.status || 'seen', note: item.note || ''
+        });
+      }
+    });
+    return entries;
+  }
+
   function renderMoreWordbook() {
     const query = moreSearch.trim().toLowerCase();
-    const entries = Object.values(state.wordbook)
-      .filter(item => !query || item.word.toLowerCase().includes(query) || String(item.note || '').toLowerCase().includes(query))
-      .sort((a, b) => (b.lastSeen || '').localeCompare(a.lastSeen || ''));
+    const allEntries = vocabularyDisplayEntries();
+    const entries = allEntries.filter(item => {
+      const text = [item.word, item.meaning, item.note].join(' ').toLowerCase();
+      const matchesQuery = !query || text.includes(query);
+      const matchesDeck = vocabularyDeckFilter === 'all'
+        || item.group === vocabularyDeckFilter
+        || item.status === vocabularyDeckFilter;
+      return matchesQuery && matchesDeck;
+    });
+    const labels = { reviewing: '复习中', upcoming: '即将学习', custom: '我添加的词', unstarted: '未开始', seen: '查过', learning: '正在学', known: '已认识', favorite: '收藏' };
     return `
       <div class="view">
-        ${pageHeader('Wordbook · 词库', '查过的词都在这里', '粘贴不背单词导出的词表，或把单词一行一个贴进来。重复单词会自动合并。', '<button class="btn btn-small btn-secondary" type="button" data-action="more-home">返回更多</button>')}
+        ${pageHeader('Wordbook · 词库', '你的 3323 个词都在这里', `复习中 ${VOCABULARY.groups && VOCABULARY.groups[0] ? VOCABULARY.groups[0].count : 0} 词 · 即将学习 ${VOCABULARY.groups && VOCABULARY.groups[1] ? VOCABULARY.groups[1].count : 0} 词。点击单词立即查看释义并播放。`, '<button class="btn btn-small btn-secondary" type="button" data-action="more-home">返回更多</button>')}
+        <div class="filter-chips">
+          ${[['all','全部'],['reviewing','复习中'],['upcoming','即将学习'],['learning','正在学'],['known','已认识']].map(item => `<button type="button" class="${vocabularyDeckFilter === item[0] ? 'active' : ''}" data-action="filter-vocabulary" data-filter="${item[0]}">${item[1]}</button>`).join('')}
+        </div>
         <section class="card card-body">
-          <label class="field-label">导入词表<textarea class="text-area" id="wordbookImport" style="min-height:120px" placeholder="每行一个单词；也可以粘贴：单词, 释义"></textarea></label>
+          <label class="field-label">补充导入其他单词<textarea class="text-area" id="wordbookImport" style="min-height:90px" placeholder="每行一个单词；也可以粘贴：单词, 释义"></textarea></label>
           <button class="btn" type="button" data-action="import-wordbook">导入单词</button>
         </section>
         <div class="toolbar" style="margin-top:16px">
           <input class="text-input" id="moreSearchInput" style="max-width:320px" value="${escapeHTML(moreSearch)}" placeholder="搜索单词或笔记">
           <button class="btn btn-small btn-secondary" type="button" data-action="search-more">筛选</button>
-          <span class="section-description">共 ${Object.keys(state.wordbook).length} 个词</span>
+          <span class="section-description">当前 ${entries.length} 个词</span>
         </div>
-        <div class="wordbook-grid">${entries.slice(0, 300).map(item => `
+        <div class="wordbook-grid">${entries.slice(0, 240).map(item => `
           <button class="card wordbook-row" type="button" data-action="lookup-word" data-word="${escapeHTML(item.word)}">
-            <strong>${escapeHTML(item.word)}</strong><span>${item.status === 'known' ? '已认识' : item.status === 'learning' ? '正在学' : item.status === 'favorite' ? '收藏' : '查过'}</span>
-          </button>`).join('') || '<section class="card empty-state"><strong>词库还是空的</strong><p>点句子里的任意单词，或先导入词表。</p></section>'}</div>
+            <strong>${escapeHTML(item.word)}</strong><span>${escapeHTML(labels[item.status] || '未开始')} · ${escapeHTML(item.group === 'reviewing' ? '复习中' : item.group === 'upcoming' ? '即将学习' : '补充词')}</span>
+            <small>${escapeHTML(String(item.meaning || '').slice(0, 70))}</small>
+          </button>`).join('') || '<section class="card empty-state"><strong>这个筛选下没有单词</strong><p>换一个分组或清空搜索。</p></section>'}</div>
       </div>`;
   }
 
@@ -3067,7 +3323,7 @@
 
   function renderMoreSearch() {
     const query = moreSearch.trim().toLowerCase();
-    const words = Object.values(state.wordbook).filter(item => !query || item.word.toLowerCase().includes(query));
+    const words = vocabularyDisplayEntries().filter(item => !query || item.word.toLowerCase().includes(query) || String(item.meaning || '').toLowerCase().includes(query));
     const sentences = unifiedSentences().filter(item => {
       const annotation = state.annotations[item.key] || {};
       const text = [item.en, item.zh, annotation.note || '', ...(annotation.tags || [])].join(' ').toLowerCase();
@@ -3338,6 +3594,7 @@
   }
 
   function renderSettings() {
+    const speechConfig = getOnlineSpeechConfig();
     const audioReady = Array.isArray(audioManifest.files) && audioManifest.files.length > 0;
     const audioStatus = audioReady
       ? '<div class="voice-status ok"><strong>课程声音已准备好</strong><br>全部课程声音都可以在断网时继续播放。</div>'
@@ -3379,6 +3636,20 @@
                 ${[0.65, 0.75, 0.8, 0.9, 1].map(rate => `<option value="${rate}" ${Math.abs(Number(state.preferences.speechRate) - rate) < 0.01 ? 'selected' : ''}>${rate}×</option>`).join('')}
               </select>
             </label>
+          </section>
+          <section class="card setting-group">
+            <h3>现场发音评分</h3>
+            <p>录音先保存在本机；点击评分后才会发送当前录音并返回分数。密钥不会写入公开代码或学习备份。</p>
+            <div class="voice-status ${speechConfig.key && speechConfig.region ? 'ok' : 'bad'}">
+              <strong>${speechConfig.key && speechConfig.region ? '现场评分已配置' : '尚未配置现场评分'}</strong><br>
+              ${speechConfig.key && speechConfig.region ? '录音结束后会立即请求在线评分。' : '未配置时仍可录音和回放，但不会生成真实分数。'}
+            </div>
+            <label class="field-label">评分密钥<input class="text-input" id="speechScoreKey" type="password" autocomplete="off" value="${escapeHTML(speechConfig.key)}"></label>
+            <label class="field-label">服务区域<input class="text-input" id="speechScoreRegion" autocomplete="off" placeholder="例如 eastasia" value="${escapeHTML(speechConfig.region)}"></label>
+            <div class="button-row">
+              <button class="btn btn-small" type="button" data-action="save-speech-config">保存评分配置</button>
+              <button class="btn btn-small btn-secondary" type="button" data-action="test-speech-config">检查配置</button>
+            </div>
           </section>
           <section class="card setting-group">
             <h3>声音与播放</h3>
@@ -4020,7 +4291,7 @@
       const match = line.match(/[A-Za-z]+(?:['’-][A-Za-z]+)*/);
       if (!match) return;
       const raw = match[0].replace(/[’]/g, "'");
-      const key = normalizeWord(raw);
+      const key = wordLookupKey(raw);
       const rest = line.replace(match[0], '').replace(/^[,，\t;；:\s]+/, '').trim();
       if (state.wordbook[key]) {
         merged += 1;
@@ -4107,8 +4378,15 @@
     if (action === 'open-task') { closeModal(); setView(target.dataset.target || 'today'); return; }
     if (action === 'lookup-word') { await openWordCard(target.dataset.word || ''); return; }
     if (action === 'play-word-audio') { await playWordAudio(target.dataset.word || '', target.dataset.url || ''); return; }
+    if (action === 'play-example-audio') {
+      const item = getItem(target.dataset.item || '');
+      if (item) {
+        try { await playAudioFiles([audioPathFor(item.id)], Number(state.settings.defaultRate) || 0.9); } catch (error) { showToast(error.message, 'error'); }
+      }
+      return;
+    }
     if (action === 'save-word-status') {
-      const key = normalizeWord(target.dataset.word || '');
+      const key = wordLookupKey(target.dataset.word || '');
       if (key) {
         const note = target.dataset.noteId ? $('#' + target.dataset.noteId) : null;
         state.wordbook[key] = Object.assign({}, state.wordbook[key] || { word: target.dataset.word, source: 'lookup' }, {
@@ -4150,6 +4428,7 @@
       render();
       return;
     }
+    if (action === 'filter-vocabulary') { vocabularyDeckFilter = target.dataset.filter || 'all'; render(); return; }
     if (action === 'quick-filter') { searchFilter = target.dataset.filter || ''; render(); return; }
     if (action === 'open-study-item') {
       state.studyResume.itemId = target.dataset.item || '';
@@ -4227,6 +4506,21 @@
     if (action === 'study-play-chunk') { playStudyChunk(Number(target.dataset.group)); return; }
     if (action === 'start-study-dictation') { startStudyDictation(); return; }
     if (action === 'speech-toggle') { startSpeechAttempt(); return; }
+    if (action === 'retry-online-score') { startOnlineSpeechAssessment(speechAttempt); return; }
+    if (action === 'save-speech-config' || action === 'test-speech-config') {
+      const keyInput = $('#speechScoreKey');
+      const regionInput = $('#speechScoreRegion');
+      const key = keyInput ? keyInput.value.trim() : '';
+      const region = regionInput ? regionInput.value.trim().toLowerCase() : '';
+      if (!key || !/^[a-z0-9-]+$/.test(region)) {
+        showToast('请填写评分密钥和正确的服务区域。', 'error');
+        return;
+      }
+      saveOnlineSpeechConfig(key, region);
+      render();
+      showToast('现场评分已经配置，录音结束后会自动评分。', 'success');
+      return;
+    }
     if (action === 'set-speech-rate') { state.preferences.speechRate = Number(target.dataset.rate) || 0.8; queueSave(); render(); return; }
     if (action === 'study-prev') { moveStudy(-1); return; }
     if (action === 'study-next') { moveStudy(1); return; }
@@ -4938,9 +5232,21 @@
       assert(html.includes(word), '词卡没有单词');
       assert(html.includes('听读音'), '词卡没有发音按钮');
       assert(html.includes('通常'), '课程单词释义缺失');
-      assert(html.includes('课程里怎么用'), '没有课程例句');
+      assert(html.includes('带声音的例句') && html.includes('play-example-audio'), '没有带播放按钮的课程例句');
       assert(wordOccurrences(word).length > 0, '没有找到课程出现位置');
       return `${word} · ${wordOccurrences(word).length} 个课程例句`;
+    });
+
+    await record('3323 词静态词库完整且可按词形查询', async () => {
+      assert(VOCABULARY.total === 3323, `词库总数异常：${VOCABULARY.total}`);
+      assert(VOCABULARY.groups[0].count === 2063 && VOCABULARY.groups[1].count === 1260, '词库分组数量异常');
+      const unique = new Set(VOCABULARY.items.map(item => wordLookupKey(item.normalized || item.word)));
+      assert(unique.size === 3323, `去重后数量异常：${unique.size}`);
+      const slice = lookupVocabulary('slices');
+      assert(slice && slice.entry.word === 'slice', '词形 slices 没有回到 slice');
+      assert(slice.entry.audio.endsWith('.mp3'), '词库条目没有音频路径');
+      assert(wordCardHTML('slice', false).includes(slice.entry.meaning), '本地词卡没有显示 PDF 释义');
+      return '复习中 2063 · 即将学习 1260 · slices → slice';
     });
 
     await record('四档复习按陌生、模糊、熟练、掌握安排日期', async () => {
@@ -5057,6 +5363,33 @@
         window.MediaRecorder = originalMediaRecorder;
         if (originalMediaDevices) Object.defineProperty(navigator, 'mediaDevices', originalMediaDevices);
         try { if (attempt.audioUrl) URL.revokeObjectURL(attempt.audioUrl); } catch (_) {}
+      }
+    });
+
+    await record('在线评分结果能转成现场分数和逐词反馈', async () => {
+      const originalFetch = window.fetch;
+      window.fetch = async () => ({
+        ok: true,
+        json: async () => ({
+          DisplayText: 'I usually wake up at seven in the morning.',
+          NBest: [{
+            Display: 'I usually wake up at seven in the morning.',
+            PronunciationAssessment: { PronScore: 86, AccuracyScore: 88, FluencyScore: 82, CompletenessScore: 90, ProsodyScore: 79 },
+            Words: [
+              { Word: 'usually', PronunciationAssessment: { AccuracyScore: 58, ErrorType: 'Mispronunciation' }, Phonemes: [{ Phoneme: 'zh', PronunciationAssessment: { AccuracyScore: 52 } }] },
+              { Word: 'morning', PronunciationAssessment: { AccuracyScore: 92, ErrorType: 'None' }, Phonemes: [] }
+            ]
+          }]
+        })
+      });
+      try {
+        const result = await requestOnlinePronunciationScore(courseSentenceItems()[0], new Blob(['x']), { key: 'test', region: 'eastasia' });
+        assert(result.score === 86, `总分解析异常：${result.score}`);
+        assert(result.wordResults[0].correct === false && result.wordResults[1].correct === true, '逐词结果异常');
+        assert(result.feedback.some(note => note.includes('usually')), '反馈没有指出低分词');
+        return `现场评分 ${result.score} 分 · 低分词 usually`;
+      } finally {
+        window.fetch = originalFetch;
       }
     });
 
