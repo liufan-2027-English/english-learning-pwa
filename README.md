@@ -1,56 +1,56 @@
-# 英语学习台 PWA v1.0.0
+# 英语学习台 PWA v2.0.0（预合成音频版）
 
-这是一个无后端的静态离线学习应用。学习记录保存在当前浏览器的 IndexedDB 中，Service Worker 只缓存程序文件，不会清理学习记录。
+这是无后端的静态离线学习应用。听力播放使用预先合成的年轻神经女声 MP3，不调用 vivo、安卓或浏览器 TTS。学习记录保存在浏览器 IndexedDB 中；Service Worker 只管理程序和音频缓存，不会清理学习记录。
 
 ## 文件说明
 
-- `index.html`：应用入口。
-- `styles.css`：桌面与手机响应式样式。
+- `index.html`、`styles.css`、`app.js`：页面、响应式样式、练习评分、间隔复习与备份。
 - `data.js`：4 个固定等级、24 个单元、192 条词块与句子。
-- `app.js`：TTS、练习评分、错题间隔复习、统计、备份和 AI 报告。
-- `manifest.webmanifest`：安卓 Chrome 安装所需信息。
-- `sw.js`：离线缓存和程序更新。
-- `icons/`：192 和 512 像素应用图标。
+- `audio/tasks.json`：192 条整项音频和句子内部 325 个短语切片，共 517 项合成任务。
+- `audio/manifest.json`、`audio-manifest.js`：音频文件清单与修订号。
+- `tools/generate_audio.py`：使用 `edge-tts` 和 `en-US-AvaMultilingualNeural` 生成年轻女声 MP3，音高略提高、语速略放慢。
+- `.github/workflows/generate-audio.yml`：云端批量生成音频、写入修订号并提交回仓库。
+- `sw.js`：预缓存程序外壳、全部 MP3 和课程清单。
+- `manifest.webmanifest`、`icons/`：PWA 安装信息与图标。
 
 ## 发布到 GitHub Pages
 
-1. 在 GitHub 创建一个仓库，例如 `english-learning-pwa`。
-2. 把这个目录内的全部文件上传到仓库根目录，保留 `icons` 文件夹。
-3. 打开仓库 **Settings → Pages**，选择 **Deploy from a branch**，分支选 `main`、目录选 `/ (root)`。
-4. 等待 Pages 发布，固定网址通常是：`https://你的GitHub用户名.github.io/english-learning-pwa/`。
-5. 在安卓 Chrome 打开该 HTTPS 地址，从菜单选择“安装应用”或“添加到主屏幕”。
+1. 在 GitHub 创建公开仓库，例如 `english-learning-pwa`。
+2. 把本目录的全部内容上传到仓库根目录，保留 `.github`、`audio`、`tools` 和 `icons` 目录。
+3. 打开 **Settings → Pages**，选择 **Deploy from a branch → main → / (root)**。
+4. 固定网址通常是 `https://用户名.github.io/english-learning-pwa/`。
+5. 打开仓库 **Actions**，运行或等待 `Generate offline audio pack` 成功变绿。首次生成 517 个 MP3 可能需要数分钟到二十多分钟。
+6. 工作流会把 `audio/*.mp3`、新修订清单和更新后的 `sw.js` 提交回同一仓库。再次等待 Pages 构建完成。
 
-发布后不要随意修改仓库名。手机必须继续使用同一个固定网址；换仓库名或域名会得到新的浏览器存储空间，旧进度不会自动出现在新网址。
+使用“GitHub一键发布.html”时，经典令牌必须同时勾选 `repo` 和 `workflow`，因为需要上传 Actions 工作流并允许它回写音频文件。
 
 ## 安卓首次离线验收
 
-1. 联网打开固定网址并完成安装，至少进入一次“听力实验室”。
-2. 打开“设置与数据”，确认英语语音标有“离线”。
-3. 若没有离线语音，在手机“设置 → 系统 → 语言和输入法 → 文字转语音输出 → Google 语音服务”中安装英语离线语音数据。不同品牌入口名称可能略有不同。
-4. 断网或开启飞行模式，彻底关闭安装后的应用并重新打开。
-5. 在“设置与数据”播放英文测试句；确认有声后，点击“我已用飞机模式确认离线有声”。
+1. 联网打开固定网址，进入一次“听力实验室”，等待音频页加载。
+2. 打开“设置与数据”，确认显示“预合成音频包已就绪”，数量应为 517。
+3. 点击“播放音频测试”，确认是年轻女声 MP3。
+4. 开启飞行模式，彻底关闭应用并重新打开。
+5. 再次播放测试音频，确认声音正常后点击“我已用飞机模式确认离线音频有声”。
 
-浏览器 TTS 是否可离线取决于手机系统实际暴露的语音。网站不会在缺少离线语音时假装成功：如果当前选中的语音依赖网络，设置页会用红色提示并要求更换。
+不需要安装 Google 文字转语音、AIService TTS 或 vivo TTS。普通 `<audio>` 能播放 MP3 即可。
 
 ## 进度保护
 
-- 学习数据保存在 IndexedDB 的 `englishStudioDB` 中；Service Worker 更新只替换 `english-studio-shell-*` 缓存。
-- 每天第一次打开会自动保存一份本地快照，最多保留最近 10 份。
-- 页面发现新版本时会等待，不会直接刷新覆盖；先导出 JSON，再点击“备份并更新”。
-- 建议每周日导出 JSON 并复制周报。清理浏览器站点数据、使用无痕模式、更换浏览器或更换网址前必须导出备份。
-- JSON 导入前会先自动导出当前数据，再替换记录。
+- 学习数据保存在 IndexedDB 的 `englishStudioDB` 中。
+- 新版本等待用户先备份再接管；Service Worker 只替换 `english-studio-shell-*` 缓存与音频缓存。
+- 每日首次打开保存本地快照，最多保留最近 10 份。
+- 每周导出 JSON；更换浏览器、网址或清理站点数据前必须先备份。
 
 ## 诊断入口
 
-以下地址参数只用于验收：
+- `?selftest=1&nointro=1`：课程数量、词数边界、听写判定、日期模式、复习阶梯、存储自检。
+- `?integrationtest=1&nointro=1`：单元通过、分级、错题排期、打卡和持久化自检。
+- `?view=settings&nointro=1`：直接进入音频设置。
+- `?demo=L1-U1&nointro=1`：直接查看一个 L1 单元练习。
 
-- `?selftest=1&nointro=1`：检查课程数量、词数边界、听写判定、日期模式和本地存储。
-- `?integrationtest=1&nointro=1`：自动运行单元通过、分级测试、错题入本、3 天排期、打卡和重读持久化。
-- `?view=settings&nointro=1`：直接进入语音设置。
+## 当前边界
 
-## 当前版本边界
-
-- 网站不调用 AI，也不会把数据发到服务器；“复制周报/错题包”后需要本人粘贴到 Codex 对话。
-- 跟读、复述采用自评；自动发音评分、录音保存和音频上传不在 MVP 中。
-- 不背单词的数据不会自动同步，需要手动打卡或填写实际时长。
-- 首版重点是寒假基础段；后续可以沿用现有数据库结构增加四级、六级与雅思模块。
+- 音频必须由 GitHub Actions 在云端生成；本地 PowerShell 环境没有可用的音频合成/输出权限，不能冒充已经生成语音。
+- 网站不调用 AI；“复制周报/错题包”后由本人粘贴到 Codex。
+- 跟读与复述采用自评，当前版本不保存手机录音。
+- 不背单词不会自动同步，需要手动打卡或填写实际时长。
