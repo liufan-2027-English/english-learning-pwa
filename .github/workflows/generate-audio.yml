@@ -6,6 +6,7 @@ on:
     branches: [main]
     paths:
       - data.js
+      - app.js
       - audio/tasks.json
       - tools/generate_audio.py
       - .github/workflows/generate-audio.yml
