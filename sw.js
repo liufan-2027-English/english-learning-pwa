@@ -3,23 +3,38 @@
  */
 'use strict';
 
-const CACHE_NAME = 'english-studio-shell-v1.0.0';
+const CACHE_NAME = 'english-studio-shell-v2.0.0';
+// AUDIO_CACHE_REVISION: 云端生成音频后由工作流更新，用于触发新的离线安装。
+const AUDIO_CACHE_REVISION = 'pending';
 const APP_SHELL = [
   './',
   './index.html',
   './styles.css',
   './data.js',
   './app.js',
+  './audio-manifest.js',
   './manifest.webmanifest',
   './icons/icon-192.png',
   './icons/icon-512.png'
 ];
 
 self.addEventListener('install', event => {
-  event.waitUntil(
-    caches.open(CACHE_NAME)
-      .then(cache => cache.addAll(APP_SHELL))
-  );
+  event.waitUntil((async () => {
+    const cache = await caches.open(CACHE_NAME);
+    await cache.addAll(APP_SHELL);
+    try {
+      const response = await fetch('./audio/manifest.json', { cache: 'no-store' });
+      if (response.ok) {
+        const manifest = await response.json();
+        if (Array.isArray(manifest.files) && manifest.files.length) {
+          await cache.addAll(manifest.files);
+        }
+      }
+    } catch (error) {
+      // 音频尚未生成时仍允许安装页面外壳；音频就绪后会触发新的 SW 更新。
+      console.warn('音频预缓存尚未就绪', AUDIO_CACHE_REVISION, error);
+    }
+  })());
 });
 
 self.addEventListener('activate', event => {
