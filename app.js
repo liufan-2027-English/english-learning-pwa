@@ -1,11 +1,12 @@
 (function () {
   'use strict';
 
-  const APP_VERSION = '2.1.1';
+  const APP_VERSION = '2.2.0';
   const SCHEMA_VERSION = 1;
   const DB_NAME = 'englishStudioDB';
   const DB_VERSION = 1;
   const DATA = window.ENGLISH_STUDIO_DATA;
+  const DAILY_SENTENCES = window.ENGLISH_STUDIO_DAILY_SENTENCES || { items: [] };
   const $ = (selector, root = document) => root.querySelector(selector);
   const $$ = (selector, root = document) => Array.from(root.querySelectorAll(selector));
 
@@ -100,7 +101,7 @@
       updatedAt: new Date().toISOString(),
       settings: {
         voiceURI: '',
-        defaultRate: 0.8,
+        defaultRate: 0.9,
         termStartDate: '2027-03-01',
         offlineVoiceConfirmed: false,
         manualRestDates: [],
@@ -123,7 +124,14 @@
       reviewHistory: [],
       dailyAssignments: {},
       sentenceDays: {},
-      sentenceErrors: {}
+      sentenceErrors: {},
+      sentenceAdaptive: {
+        level: 1,
+        lastPlanDate: '',
+        lastAccuracy: null,
+        lastAdjustment: '先从短句开始，做够几次后再按表现调整。'
+      },
+      wordErrors: {}
     };
   }
 
@@ -135,6 +143,10 @@
     }
     const merged = Object.assign({}, defaults, raw);
     merged.settings = Object.assign({}, defaults.settings, raw.settings || {});
+    if (String(raw.appVersion || '0').localeCompare('2.2.0', undefined, { numeric: true }) < 0
+      && ![0.75, 1, 1.25].some(rate => Math.abs(Number(merged.settings.defaultRate) - rate) < 0.01)) {
+      merged.settings.defaultRate = 0.9;
+    }
     merged.placement = Object.assign({}, defaults.placement, raw.placement || {});
     merged.unitProgress = raw.unitProgress && typeof raw.unitProgress === 'object' ? raw.unitProgress : {};
     merged.itemStats = raw.itemStats && typeof raw.itemStats === 'object' ? raw.itemStats : {};
@@ -143,6 +155,8 @@
     merged.dailyAssignments = raw.dailyAssignments && typeof raw.dailyAssignments === 'object' ? raw.dailyAssignments : {};
     merged.sentenceDays = raw.sentenceDays && typeof raw.sentenceDays === 'object' ? raw.sentenceDays : {};
     merged.sentenceErrors = raw.sentenceErrors && typeof raw.sentenceErrors === 'object' ? raw.sentenceErrors : {};
+    merged.sentenceAdaptive = Object.assign({}, defaults.sentenceAdaptive, raw.sentenceAdaptive || {});
+    merged.wordErrors = raw.wordErrors && typeof raw.wordErrors === 'object' ? raw.wordErrors : {};
     merged.sessions = Array.isArray(raw.sessions) ? raw.sessions : [];
     merged.reviewHistory = Array.isArray(raw.reviewHistory) ? raw.reviewHistory : [];
     merged.currentLevel = LEVEL_ORDER.includes(raw.currentLevel) ? raw.currentLevel : 'L1';
@@ -335,7 +349,7 @@
       ramp: [
         { id: 'ramp-vocab', title: '不背单词到期复习', desc: '只看英忆中，三秒规则；先暂停新增词。', minutes: 45 },
         { id: 'ramp-listening', title: '分级听力启动', desc: '完成一次当前级别短练；句子先逐块听，不追长材料。', minutes: 30, action: 'listening' },
-        { id: 'ramp-grammar', title: '今日五句中译英', desc: '先独立翻译，再对照参考句并重做没把握的句子。', minutes: 20, action: 'sentences' },
+        { id: 'ramp-grammar', title: '今日至少十句', desc: '看英文，先在心里想中文，再对照中文答案。', minutes: 20, action: 'sentences' },
         { id: 'ramp-record', title: '记录问题', desc: '写下今天最没听清的三个词块或一个语法问题。', minutes: 10 }
       ],
       reduced: [
@@ -348,7 +362,7 @@
         { id: 'winter-word-sound', title: '单词声音识别', desc: '从今天的词中挑 10 个，听音辨义并回写。', minutes: 15, action: 'listening' },
         { id: 'winter-listening', title: '分级听力训练', desc: '当前级别逐块听、选择、听写、跟读并复述。', minutes: 60, action: 'listening' },
         { id: 'winter-recall', title: '前一天句子复述', desc: '关闭字幕听昨天的 3–5 个句块并口头复述。', minutes: 15 },
-        { id: 'winter-grammar', title: '今日五句中译英', desc: '先独立翻译，再对照参考句，没把握的句子进入错题。', minutes: 45, action: 'sentences' },
+        { id: 'winter-grammar', title: '今日至少十句', desc: '按当前难度看英文想中文，没翻对的句子进入错题。', minutes: 45, action: 'sentences' },
         { id: 'winter-reading', title: '精读与拆句', desc: '找谓语、主干和连接关系，仿写三个句型。', minutes: 45 },
         { id: 'winter-output', title: '写作或口语输出', desc: '独立写作或录音复述；不得先用 AI 代写。', minutes: 60 },
         { id: 'winter-feedback', title: 'AI 批改与重写', desc: '只记录错误类型，完成第二遍重写或重录。', minutes: 45 },
@@ -363,7 +377,7 @@
       term_weekday: [
         { id: 'termwd-vocab', title: '词汇到期复习', desc: '三秒规则复习 25 分钟。', minutes: 25 },
         { id: 'termwd-input', title: '听力或阅读输入', desc: '按当天安排完成一项短输入训练。', minutes: 35, action: 'listening' },
-        { id: 'termwd-output', title: '今日五句中译英', desc: '完成五句翻译，对照参考句并重做不熟的句子。', minutes: 30, action: 'sentences' }
+        { id: 'termwd-output', title: '今日至少十句', desc: '看英文想中文，至少完成十句，想继续可以再加。', minutes: 30, action: 'sentences' }
       ],
       term_weekend: [
         { id: 'termwe-vocab', title: '本周词汇与词块回收', desc: '回看本周错题与搭配，做一次主动回忆。', minutes: 45 },
@@ -405,26 +419,155 @@
     return value;
   }
 
-  function sentencePool() {
-    const preferredLevel = getLevelIndex(state.currentLevel) >= getLevelIndex('L3') ? state.currentLevel : 'L3';
-    const level = getLevel(preferredLevel) || getLevel('L3');
-    const items = level ? level.units.flatMap(unit => unit.items).filter(item => item.kind === 'sentence') : [];
-    return items.length ? items : allLevels().flatMap(itemLevel => itemLevel.units.flatMap(unit => unit.items)).filter(item => item.kind === 'sentence');
+  function dailySentenceBaseId(instanceId) {
+    return String(instanceId || '').split('#')[0];
+  }
+
+  function resolveSentenceItem(instanceId) {
+    const baseId = dailySentenceBaseId(instanceId);
+    const daily = (DAILY_SENTENCES.items || []).find(item => item.id === baseId);
+    if (daily) {
+      return Object.assign({}, daily, {
+        id: instanceId,
+        baseId: baseId,
+        source: 'daily',
+        level: '每日',
+        unitId: 'daily',
+        kind: 'sentence'
+      });
+    }
+    const original = getItem(baseId);
+    return original ? Object.assign({}, original, { id: instanceId, baseId: original.id, source: 'unit' }) : null;
+  }
+
+  function sentenceErrorKey(item) {
+    return item.baseId || item.id;
+  }
+
+  function recentSentenceStats(excludeDate = '') {
+    const attempts = [];
+    Object.keys(state.sentenceDays).sort().reverse().forEach(key => {
+      if (key === excludeDate) return;
+      const plan = state.sentenceDays[key];
+      if (!plan || !plan.items) return;
+      plan.ids.slice().reverse().forEach(id => {
+        const record = plan.items[id];
+        if (!record || !record.selfRating) return;
+        attempts.push(record.selfRating === 'clear' ? 1 : 0);
+      });
+    });
+    const recent = attempts.slice(0, 20);
+    return {
+      attempts: recent.length,
+      correct: recent.reduce((sum, value) => sum + value, 0),
+      accuracy: recent.length ? Math.round(recent.reduce((sum, value) => sum + value, 0) / recent.length * 100) : null
+    };
+  }
+
+  function ensureSentenceAdaptive(key) {
+    const adaptive = state.sentenceAdaptive || (state.sentenceAdaptive = {
+      level: 1, lastPlanDate: '', lastAccuracy: null,
+      lastAdjustment: '先从短句开始，做够几次后再按表现调整。'
+    });
+    if (adaptive.lastPlanDate === key) return adaptive;
+    const stats = recentSentenceStats(key);
+    let level = clamp(Number(adaptive.level) || 1, 1, 6);
+    let adjustment = '最近还在积累记录，今天先保持现在的难度。';
+    if (stats.attempts >= 10) {
+      if (stats.accuracy >= 80) {
+        const oldLevel = level;
+        level = clamp(level + 0.5, 1, 6);
+        adjustment = level > oldLevel
+          ? '最近翻得比较稳，今天把难度往上调了半档，继续慢慢加。'
+          : '最近翻得很稳，现在已经在最高一档，今天继续把长句理解练扎实。';
+      } else if (stats.accuracy < 60) {
+        const oldLevel = level;
+        level = clamp(level - 1, 1, 6);
+        adjustment = level < oldLevel
+          ? '最近还有不少没翻对，今天先把难度降一档，不硬追进度。'
+          : '最近还有不少没翻对，今天先停在最基础的短句，把意思抓稳。';
+      } else {
+        adjustment = '最近正确率在中间，今天先保持现在的难度。';
+      }
+    }
+    adaptive.level = level;
+    adaptive.lastPlanDate = key;
+    adaptive.lastAccuracy = stats.accuracy;
+    adaptive.lastAdjustment = adjustment;
+    return adaptive;
+  }
+
+  function sentenceStageName(level) {
+    const stage = Math.max(1, Math.min(6, Math.ceil(Number(level) || 1)));
+    return ['短句入门', '五词短句', '中句起步', '中句练习', '长句理解', '复合句理解'][stage - 1];
+  }
+
+  function sentenceStageGroups(key) {
+    const adaptive = ensureSentenceAdaptive(key);
+    const level = clamp(Number(adaptive.level) || 1, 1, 6);
+    const stages = Number.isInteger(level) ? [level] : [Math.floor(level), Math.ceil(level)];
+    const seed = stableTextNumber(key);
+    return stages.map(stage => {
+      const items = (DAILY_SENTENCES.items || []).filter(item => item.stage === stage);
+      const offset = items.length ? seed % items.length : 0;
+      return items.slice(offset).concat(items.slice(0, offset));
+    });
+  }
+
+  function sentenceInstanceId(baseId, usedIds) {
+    const count = usedIds.filter(id => dailySentenceBaseId(id) === baseId).length;
+    return count ? `${baseId}#${count + 1}` : baseId;
+  }
+
+  function appendSentenceInstances(key, count, providedPlan = null) {
+    const plan = providedPlan || ensureSentencePlan(key);
+    const groups = sentenceStageGroups(key);
+    const picked = [];
+    const usedBases = new Set(plan.ids.map(dailySentenceBaseId));
+    const pickedBases = new Set();
+    const seed = stableTextNumber(key) % 10;
+    let round = 0;
+    while (picked.length < count && groups.some(group => group.length)) {
+      groups.forEach(group => {
+        if (picked.length >= count || !group.length) return;
+        const fresh = group.filter(item => !usedBases.has(item.id) && !pickedBases.has(item.id));
+        const reusable = group.filter(item => !pickedBases.has(item.id));
+        const source = fresh.length ? fresh : reusable;
+        if (!source.length) return;
+        const item = source[(seed + round) % source.length];
+        picked.push(item);
+        pickedBases.add(item.id);
+      });
+      round += 1;
+      if (round > 200) break;
+    }
+    const allUsed = plan.ids.slice();
+    const instances = picked.map(item => {
+      const instanceId = sentenceInstanceId(item.id, allUsed);
+      allUsed.push(instanceId);
+      return instanceId;
+    });
+    const candidates = instances.sort((a, b) => {
+      const left = resolveSentenceItem(a);
+      const right = resolveSentenceItem(b);
+      return (left.stage - right.stage) || (left.order - right.order);
+    });
+    plan.ids.push(...candidates);
+    return candidates;
   }
 
   function ensureSentencePlan(key) {
-    const pool = sentencePool();
     const existing = state.sentenceDays[key];
-    if (existing && Array.isArray(existing.ids) && existing.ids.length && existing.ids.every(id => getItem(id))) {
+    if (existing && Array.isArray(existing.ids) && existing.ids.length && existing.ids.every(id => resolveSentenceItem(id))) {
       if (!existing.items || typeof existing.items !== 'object') existing.items = {};
       if (!existing.reviews || typeof existing.reviews !== 'object') existing.reviews = {};
+      if (!Number(existing.target) || Number(existing.target) < 10) existing.target = 10;
+      if (existing.ids.length < 10) appendSentenceInstances(key, 10 - existing.ids.length, existing);
       return existing;
     }
-    const count = Math.min(5, pool.length);
-    const start = pool.length ? stableTextNumber(key) % pool.length : 0;
-    const ids = [];
-    for (let offset = 0; offset < count; offset += 1) ids.push(pool[(start + offset * 7) % pool.length].id);
-    state.sentenceDays[key] = { ids, items: {}, reviews: {}, startedAt: '', completedAt: '' };
+    ensureSentenceAdaptive(key);
+    state.sentenceDays[key] = { ids: [], items: {}, reviews: {}, target: 10, startedAt: '', completedAt: '' };
+    appendSentenceInstances(key, 10, state.sentenceDays[key]);
     queueSave();
     return state.sentenceDays[key];
   }
@@ -435,8 +578,19 @@
     if (!bucket[itemId]) {
       bucket[itemId] = {
         draft: '', lastAttempt: '', attempts: 0, submittedAt: '', referenceShown: false,
-        selfRating: '', updatedAt: ''
+        selfRating: '', meaningInput: '', meaningScore: null, meaningHits: 0, meaningTotal: 0,
+        direction: 'en-zh', updatedAt: ''
       };
+    }
+    if (!bucket[itemId].direction) {
+      const legacy = bucket[itemId];
+      legacy.legacyDraft = legacy.draft || legacy.lastAttempt || '';
+      legacy.legacyAttempts = legacy.attempts || 0;
+      legacy.draft = '';
+      legacy.lastAttempt = '';
+      legacy.attempts = 0;
+      legacy.referenceShown = false;
+      legacy.direction = 'en-zh';
     }
     return bucket[itemId];
   }
@@ -445,13 +599,15 @@
     const plan = ensureSentencePlan(key);
     const done = plan.ids.filter(id => {
       const record = plan.items[id];
-      return record && record.selfRating === 'clear';
+      return record && record.selfRating;
     }).length;
-    return { done, total: plan.ids.length, percent: plan.ids.length ? Math.round(done / plan.ids.length * 100) : 100 };
+    const clear = plan.ids.filter(id => plan.items[id] && plan.items[id].selfRating === 'clear').length;
+    const target = Number(plan.target) || 10;
+    return { done, clear, total: target, planned: plan.ids.length, percent: Math.min(100, Math.round(done / target * 100)) };
   }
 
   function sentenceStatusLabel(rating) {
-    return { clear: '已掌握', fuzzy: '还不太会', unclear: '没写出来' }[rating] || '待完成';
+    return { clear: '翻对了', fuzzy: '没翻对', unclear: '没翻对' }[rating] || '待完成';
   }
 
   function getSentenceErrors(key = dateKey()) {
@@ -460,21 +616,28 @@
       .sort((a, b) => (a.nextDue || '').localeCompare(b.nextDue || ''));
   }
 
+  function getWordErrors(key = dateKey()) {
+    return Object.values(state.wordErrors)
+      .filter(error => error.inNotebook && error.nextDue && error.nextDue <= key)
+      .sort((a, b) => (a.nextDue || '').localeCompare(b.nextDue || ''));
+  }
+
   function getCombinedDueErrors(key = dateKey()) {
-    return getDueErrors(key).length + getSentenceErrors(key).length;
+    return getDueErrors(key).length + getSentenceErrors(key).length + getWordErrors(key).length;
   }
 
   function getCombinedErrorCount() {
-    return Object.keys(state.errors).length + Object.keys(state.sentenceErrors).length;
+    return Object.keys(state.errors).length + Object.keys(state.sentenceErrors).length + Object.keys(state.wordErrors).length;
   }
 
   function addOrUpdateSentenceError(item, rating, record) {
     const today = dateKey();
     const type = rating === 'unclear' ? 'sentence_unclear' : 'sentence_fuzzy';
-    const existing = state.sentenceErrors[item.id];
+    const key = sentenceErrorKey(item);
+    const existing = state.sentenceErrors[key];
     if (existing) {
       existing.errorTypes = [type];
-      existing.wrongAnswer = record.lastAttempt || existing.wrongAnswer || '';
+      existing.wrongAnswer = record.meaningInput || record.lastAttempt || existing.wrongAnswer || '';
       existing.misses = (existing.misses || 0) + 1;
       existing.lastSeen = new Date().toISOString();
       existing.nextDue = addDays(today, 1);
@@ -482,8 +645,8 @@
       existing.status = 'due';
       return;
     }
-    state.sentenceErrors[item.id] = {
-      id: item.id,
+    state.sentenceErrors[key] = {
+      id: key,
       source: 'sentence',
       itemId: item.id,
       level: item.level,
@@ -491,7 +654,7 @@
       en: item.en,
       zh: item.zh,
       errorTypes: [type],
-      wrongAnswer: record.lastAttempt || '',
+      wrongAnswer: record.meaningInput || record.lastAttempt || '',
       replays: 0,
       misses: 1,
       firstSeen: new Date().toISOString(),
@@ -503,7 +666,7 @@
   }
 
   function promoteSentenceReview(item) {
-    const error = state.sentenceErrors[item.id];
+    const error = state.sentenceErrors[sentenceErrorKey(item)];
     if (!error) return;
     const today = dateKey();
     error.intervalStage = Math.min((error.intervalStage || 0) + 1, REVIEW_STEPS.length);
@@ -517,7 +680,7 @@
   function finishSentenceTaskIfComplete(key = dateKey()) {
     const plan = ensureSentencePlan(key);
     const progress = sentencePlanProgress(key);
-    if (!progress.total || progress.done < progress.total || plan.completedAt) return false;
+    if (progress.done < progress.total || plan.completedAt) return false;
     const now = new Date().toISOString();
     plan.completedAt = now;
     const mode = getModeForDate(key);
@@ -642,6 +805,74 @@
     queueSave();
   }
 
+  function normalizeWord(value) {
+    return normalizedText(String(value || '').replace(/[^a-zA-Z0-9'\s-]/g, ' '));
+  }
+
+  function wordTokens(item) {
+    return String(item.en || '').split(/\s+/).map(raw => ({
+      raw: raw,
+      target: normalizeWord(raw)
+    })).filter(token => token.target);
+  }
+
+  function recordWordCheck(item, word, correct) {
+    const key = normalizeWord(word);
+    if (!key) return;
+    const existing = state.wordErrors[key];
+    const now = new Date().toISOString();
+    if (correct) {
+      if (!existing) return;
+      existing.correctStreak = (existing.correctStreak || 0) + 1;
+      existing.lastCorrect = now;
+      existing.lastSeen = now;
+      existing.status = existing.inNotebook ? 'reviewing' : 'improving';
+      if (existing.correctStreak >= 2) delete state.wordErrors[key];
+      return;
+    }
+    if (existing) {
+      existing.misses = (existing.misses || 0) + 1;
+      existing.correctStreak = 0;
+      existing.lastSeen = now;
+      existing.context = existing.context || item.en;
+      if (existing.misses >= 2) {
+        existing.inNotebook = true;
+        existing.nextDue = addDays(dateKey(), 1);
+        existing.intervalStage = 0;
+        existing.status = 'due';
+      }
+      return;
+    }
+    state.wordErrors[key] = {
+      id: key,
+      source: 'word',
+      word: word,
+      en: word,
+      zh: item.zh || '',
+      context: item.en,
+      wrongAnswer: '',
+      misses: 1,
+      correctStreak: 0,
+      firstSeen: now,
+      lastSeen: now,
+      inNotebook: false,
+      nextDue: '',
+      intervalStage: 0,
+      status: 'wrong'
+    };
+  }
+
+  function recordWordDictationAttempt(item, allCorrect, userText, replays) {
+    const stats = ensureItemStats(item.id);
+    stats.dictAttempts += 1;
+    stats.dictCorrect += allCorrect ? 1 : 0;
+    stats.totalReplays += replays || 0;
+    stats.lastSeen = dateKey();
+    stats.lastCorrect = allCorrect;
+    if (allCorrect) promoteReviewIfDue(item);
+    queueSave();
+  }
+
   function recordSelfRating(item, rating, replays) {
     if (rating === 'clear') return;
     addOrUpdateError(item, rating === 'unfamiliar' ? 'retell_unfamiliar' : 'retell_fuzzy', `自评：${rating === 'unfamiliar' ? '不会' : '不熟'}`, replays || 0, false);
@@ -697,7 +928,7 @@
     const labels = {
       meaning_misheard: '听音辨义错误', missed_completely: '完全没听出', dictation_error: '听写错误',
       omission: '漏词', spelling_error: '拼写错误', retell_fuzzy: '复述不熟', retell_unfamiliar: '复述不会',
-      sentence_fuzzy: '句子还不太会', sentence_unclear: '句子没写出来'
+      sentence_fuzzy: '句子没翻对', sentence_unclear: '句子没翻对'
     };
     return labels[type] || type;
   }
@@ -763,7 +994,7 @@
     });
   }
 
-  async function playAudioFiles(paths, rate) {
+  async function playAudioFiles(paths, rate, gapMs = 260) {
     cancelSpeech();
     const token = speechRunToken;
     setPlaybackUI(true);
@@ -771,7 +1002,7 @@
       for (let index = 0; index < paths.length; index += 1) {
         if (token !== speechRunToken) return;
         await playOneAudio(paths[index], rate, token);
-        if (index < paths.length - 1) await new Promise(resolve => setTimeout(resolve, 260));
+        if (index < paths.length - 1) await new Promise(resolve => setTimeout(resolve, gapMs));
       }
     } finally {
       if (token === speechRunToken) setPlaybackUI(false);
@@ -919,7 +1150,8 @@
     const actualMinutes = totalActualMinutes(today);
     const dueListening = getDueErrors(today).length;
     const dueSentences = getSentenceErrors(today).length;
-    const dueErrors = dueListening + dueSentences;
+    const dueWords = getWordErrors(today).length;
+    const dueErrors = dueListening + dueSentences + dueWords;
     const priorities = mode === 'rest' ? [] : priorityTasksForMode(mode, tasks);
     const priorityIds = new Set(priorities.map(task => task.id));
     const remainingTasks = tasks.filter(task => !priorityIds.has(task.id));
@@ -934,7 +1166,7 @@
       const record = getTaskDay(today).tasks[task.id];
       return task.action && !(record && record.done);
     });
-    const actionLabels = { sentences: '开始今日五句', listening: '开始听力', settings: '检查课程', errors: '复习错题', records: '查看记录' };
+    const actionLabels = { sentences: '开始今日十句', listening: '开始听力', settings: '检查课程', errors: '复习错题', records: '查看记录' };
     let primaryButton = '';
     if (mode !== 'rest') {
       const target = nextPriority ? nextPriority.action : (dueErrors ? 'errors' : 'listening');
@@ -949,6 +1181,7 @@
       <div class="notice due-notice"><span>↻</span><div><strong>有 ${dueErrors} 条到期内容</strong>先回收以前没掌握的听力和句子，再继续新内容。</div><div class="button-row">
         ${dueListening ? '<button class="btn btn-small btn-secondary" type="button" data-action="start-due-review">复习听力</button>' : ''}
         ${dueSentences ? '<button class="btn btn-small btn-soft" type="button" data-action="open-task" data-target="sentences">重做句子</button>' : ''}
+        ${dueWords ? '<button class="btn btn-small btn-secondary" type="button" data-action="open-task" data-target="listening">练听写错词</button>' : ''}
       </div></div>` : '';
 
     return `
@@ -1001,7 +1234,7 @@
               <section class="card quick-card">
                 <h3>今日进度</h3>
                 <div class="stat-row"><span class="stat-label">优先任务</span><span class="stat-number">${priorityDone}<small>/${priorities.length}</small></span></div>
-                <div class="stat-row"><span class="stat-label">今日五句</span><span class="stat-number">${sentenceProgress.done}<small>/${sentenceProgress.total}</small></span></div>
+                <div class="stat-row"><span class="stat-label">今日句子</span><span class="stat-number">${sentenceProgress.done}<small>/${sentenceProgress.total}</small></span></div>
                 <div class="stat-row"><span class="stat-label">到期内容</span><span class="stat-number">${dueErrors}</span></div>
                 <div class="stat-row"><span class="stat-label">实际学习</span><span class="stat-number">${actualMinutes}<small> 分钟</small></span></div>
                 <div class="button-row" style="margin-top:12px">
@@ -1015,16 +1248,16 @@
   }
 
   function currentSentenceItem() {
-    if (activeSentenceReviewId) return getItem(activeSentenceReviewId);
+    if (activeSentenceReviewId) return resolveSentenceItem(activeSentenceReviewId);
     const plan = ensureSentencePlan(dateKey());
     const itemId = plan.ids[activeSentenceIndex];
-    return itemId ? getItem(itemId) : null;
+    return itemId ? resolveSentenceItem(itemId) : null;
   }
 
   function firstPendingSentenceIndex(plan) {
     const index = plan.ids.findIndex(id => {
       const record = plan.items[id];
-      return !(record && record.selfRating === 'clear');
+      return !(record && record.selfRating);
     });
     return index >= 0 ? index : plan.ids.length;
   }
@@ -1036,17 +1269,15 @@
   }
 
   function renderSentenceCompletion(plan) {
-    const completed = plan.ids.filter(id => {
-      const record = plan.items[id];
-      return record && record.selfRating === 'clear';
-    }).length;
+    const progress = sentencePlanProgress(dateKey());
     return `
       <section class="card sentence-complete">
         <span class="empty-icon">✓</span>
-        <h3>今天的五句完成了</h3>
-        <p>已经完成 ${completed} / ${plan.ids.length} 句。写得不熟的句子已经放进错题，之后还会再出现。</p>
+        <h3>今天的句子练完了</h3>
+        <p>今日 <strong>${progress.done}/${progress.total}</strong>。翻对了 ${progress.clear} 句，没翻对的已经放进错题。想继续也可以再加五句。</p>
         <div class="button-row" style="justify-content:center">
-          <button class="btn" type="button" data-action="open-task" data-target="errors">查看错题</button>
+          <button class="btn" type="button" data-action="extend-sentence-plan">再练 5 句</button>
+          <button class="btn btn-secondary" type="button" data-action="open-task" data-target="errors">查看错题</button>
           <button class="btn btn-secondary" type="button" data-action="open-task" data-target="today">回到今日学习</button>
         </div>
       </section>`;
@@ -1058,17 +1289,17 @@
     const reviewing = Boolean(activeSentenceReviewId);
     const item = currentSentenceItem();
     const progress = sentencePlanProgress(today);
-    if (!reviewing && (!item || progress.done >= progress.total)) {
+    if (!reviewing && (!item || progress.done >= plan.ids.length)) {
       return `
         <div class="view">
-          ${pageHeader('Five Sentences · 今日五句', '每天五句，把想法写成英文', '先独立翻译，再对照参考句。写得不熟的句子会进入统一错题，之后重做。')}
+          ${pageHeader('Daily Sentences · 今日十句', '看英文，先在心里想中文', '先独立理解，再点开中文对照。没翻对的句子会进入统一错题，之后重做。')}
           ${renderSentenceCompletion(plan)}
         </div>`;
     }
     if (!item) {
       return `
         <div class="view">
-          ${pageHeader('Five Sentences · 今日五句', '这句话暂时找不到', '请返回今日学习，稍后再试。')}
+          ${pageHeader('Daily Sentences · 今日十句', '这句话暂时找不到', '请返回今日学习，稍后再试。')}
           <button class="btn" type="button" data-action="open-task" data-target="today">回到今日学习</button>
         </div>`;
     }
@@ -1076,48 +1307,53 @@
     const referenceShown = Boolean(record.referenceShown);
     const prompt = `
       <div class="sentence-prompt-wrap">
-        <p class="eyebrow">中文原句</p>
-        <h3 class="sentence-prompt">${escapeHTML(item.zh)}</h3>
+        <p class="eyebrow">英文句子</p>
+        <h3 class="sentence-prompt english-prompt">${escapeHTML(item.en)}</h3>
       </div>`;
     let body = '';
     if (!referenceShown) {
       body = `
         ${prompt}
-        ${record.selfRating === 'fuzzy' || record.selfRating === 'unclear' ? `<div class="notice sentence-retry-note"><span>↻</span><div><strong>这句已经进入错题</strong>参考句先收起来，凭刚才的印象重新写一遍。</div></div>` : ''}
-        <form class="sentence-form" data-form="sentence">
-          <label class="field-label" for="sentenceDraft">你的翻译
-            <textarea class="text-area sentence-input" id="sentenceDraft" data-sentence-input placeholder="先不看英文，写出完整句子" autocomplete="off" autocapitalize="sentences">${escapeHTML(record.draft || '')}</textarea>
-          </label>
-          <div class="button-row">
-            <button class="btn" type="submit">核对参考句</button>
-            <button class="btn btn-secondary" type="button" data-action="show-sentence-reference">直接看参考句</button>
-          </div>
-        </form>`;
+        <p class="sentence-think-note">先在心里或口头翻成中文，想好以后再看答案。</p>
+        <div class="button-row" style="justify-content:center">
+          <button class="btn" type="button" data-action="show-sentence-reference">看中文</button>
+        </div>`;
     } else {
       body = `
         ${prompt}
         <div class="sentence-compare">
-          <section><p class="eyebrow">我的翻译</p><p class="my-translation">${record.lastAttempt ? escapeHTML(record.lastAttempt) : '<span class="muted-copy">这次没有填写</span>'}</p></section>
-          <section class="reference-sentence"><p class="eyebrow">参考句</p><p>${escapeHTML(item.en)}</p></section>
+          <section><p class="eyebrow">英文</p><p>${escapeHTML(item.en)}</p></section>
+          <section class="reference-sentence"><p class="eyebrow">中文意思</p><p>${escapeHTML(item.zh)}</p></section>
         </div>
-        <p class="sentence-compare-note">重点比较主谓、时态、连接词和固定搭配。意思相近的写法也可能正确，以你能解释清楚的表达为准。</p>
-        <div class="self-check-grid sentence-rating">
-          <button class="self-check" type="button" data-action="rate-sentence" data-rating="clear">✓ 基本正确<br><small>下一句</small></button>
-          <button class="self-check" type="button" data-action="rate-sentence" data-rating="fuzzy">◐ 还不太会<br><small>放进错题并重写</small></button>
-          <button class="self-check" type="button" data-action="rate-sentence" data-rating="unclear">× 没写出来<br><small>放进错题并重写</small></button>
+        <p class="sentence-compare-note">先自己判断意思有没有翻对。需要参考时，可以把刚才想到的中文写下来，看看命中了几个关键词。</p>
+        <form class="sentence-form" data-form="sentence-score">
+          <label class="field-label" for="sentenceMeaningInput">可选：写下你刚才想到的中文
+            <textarea class="text-area sentence-input meaning-input" id="sentenceMeaningInput" data-meaning-input placeholder="不用逐字照抄，写出你的意思就可以" autocomplete="off">${escapeHTML(record.meaningInput || '')}</textarea>
+          </label>
+          <div class="button-row">
+            <button class="btn btn-secondary" type="submit">看看关键词命中率</button>
+          </div>
+        </form>
+        ${record.meaningScore == null ? '' : `<div class="feedback ${record.meaningScore >= 80 ? 'correct' : record.meaningScore >= 60 ? '' : 'wrong'}"><strong>关键词命中 ${record.meaningHits}/${record.meaningTotal} 个</strong> · 命中率 ${record.meaningScore}%。意思差不多就算翻对了，不用逐字一样。</div>`}
+        <div class="self-check-grid sentence-rating two-choices">
+          <button class="self-check" type="button" data-action="rate-sentence" data-rating="clear">✓ 翻对了<br><small>下一句</small></button>
+          <button class="self-check" type="button" data-action="rate-sentence" data-rating="fuzzy">× 没翻对<br><small>放进错题，继续下一句</small></button>
         </div>`;
     }
-    const position = reviewing ? '错题重做' : `第 ${Math.min(activeSentenceIndex + 1, plan.ids.length)} / ${plan.ids.length} 句`;
+    const position = reviewing ? '错题重做' : `今日 ${progress.done}/${progress.total}`;
+    const itemTag = item.stage ? `${sentenceStageName(item.stage)} · 第 ${activeSentenceIndex + 1} 句` : `${item.level} · 第 ${getUnit(item.unitId) ? getUnit(item.unitId).number : 1} 单元`;
+    const adaptive = ensureSentenceAdaptive(today);
     return `
       <div class="view">
-        ${pageHeader(reviewing ? 'Sentence Review · 错题重做' : 'Five Sentences · 今日五句', reviewing ? '把没掌握的句子再写一遍' : '每天五句，把想法写成英文', reviewing ? '重新翻译后对照参考句，再按真实情况标记。' : '先独立翻译，再对照参考句。写得不熟的句子会进入统一错题。', reviewing ? '<button class="btn btn-small btn-secondary" type="button" data-action="exit-sentence-review">返回错题</button>' : '')}
+        ${pageHeader(reviewing ? 'Sentence Review · 错题重做' : 'Daily Sentences · 今日十句', reviewing ? '把没翻对的句子再理解一遍' : '看英文，先在心里想中文', reviewing ? '先自己理解，再点开中文对照。' : '先自己理解，再对照中文；没翻对的会进入错题。', reviewing ? '<button class="btn btn-small btn-secondary" type="button" data-action="exit-sentence-review">返回错题</button>' : '')}
+        ${reviewing ? '' : `<div class="notice sentence-level-note"><span>i</span><div><strong>今天练：${escapeHTML(sentenceStageName(adaptive.level))}</strong>${escapeHTML(adaptive.lastAdjustment)}</div></div>`}
         <section class="card sentence-shell">
           <div class="exercise-top">
             <div class="exercise-progress">
               <div class="progress-label" style="color:var(--muted)"><span>${position}</span><strong>${reviewing ? sentenceStatusLabel(record.selfRating) : `${progress.done}/${progress.total}`}</strong></div>
               <div class="progress-track"><div class="progress-fill" style="width:${reviewing ? (referenceShown ? 70 : 35) : progress.percent}%"></div></div>
             </div>
-            <span class="tag">${escapeHTML(item.level)} · 第 ${escapeHTML(getUnit(item.unitId) ? getUnit(item.unitId).number : 1)} 单元</span>
+            <span class="tag">${escapeHTML(itemTag)}</span>
           </div>
           <div class="exercise-body sentence-body">${body}</div>
         </section>
@@ -1140,7 +1376,7 @@
       if (items.length) {
         activeSession = {
           mode: 'placement', items, index: state.placement.pending.index || 0,
-          results: state.placement.pending.results || [], rate: 0.85, phase: 'choice',
+          results: state.placement.pending.results || [], rate: Number(state.settings.defaultRate) || 0.9, phase: 'choice',
           replays: 0, options: [], choiceAnswered: false, choiceCorrect: null,
           selectedOption: null, dictationInput: '', dictationResult: null,
           revealed: false, selfRating: '', completed: false
@@ -1224,7 +1460,11 @@
     if (!activeSession) return;
     const item = activeSession.items[activeSession.index];
     if (!item) return;
-    activeSession.phase = activeSession.mode === 'review' ? 'dictation' : 'choice';
+    activeSession.phase = activeSession.mode === 'unit' ? 'listen' : activeSession.mode === 'review' ? 'dictation' : 'choice';
+    activeSession.listenStep = activeSession.mode === 'unit' ? 'blind' : '';
+    activeSession.blindHeard = false;
+    activeSession.textHeard = false;
+    activeSession.chunksHeard = false;
     activeSession.replays = 0;
     activeSession.options = buildChoiceOptions(item);
     activeSession.choiceAnswered = false;
@@ -1232,11 +1472,16 @@
     activeSession.selectedOption = null;
     activeSession.dictationInput = '';
     activeSession.dictationResult = null;
+    activeSession.wordInputs = wordTokens(item).map(() => '');
+    activeSession.wordResults = wordTokens(item).map(() => null);
+    activeSession.wordOverLimit = wordTokens(item).map(() => false);
+    activeSession.dictationChecks = 0;
+    activeSession.wordPassed = false;
+    activeSession.wrongWords = [];
     activeSession.revealed = false;
     activeSession.selfRating = '';
     activeSession.displayMode = 'both';
-    const defaultRate = activeSession.mode === 'review' ? state.settings.defaultRate : getLevel(item.level).defaultRate;
-    activeSession.rate = defaultRate || 0.8;
+    activeSession.rate = Number(state.settings.defaultRate) || 0.9;
   }
 
   function startSession(unitId, mode = 'unit') {
@@ -1244,9 +1489,10 @@
     if (!unit) return;
     activeSession = {
       mode, unitId, level: unit.level, items: unit.items.slice(), index: 0,
-      results: [], rate: getLevel(unit.level).defaultRate, phase: 'choice',
+      results: [], rate: Number(state.settings.defaultRate) || 0.9, phase: 'listen',
       replays: 0, options: [], choiceAnswered: false, choiceCorrect: null,
       selectedOption: null, dictationInput: '', dictationResult: null,
+      wordInputs: [], wordResults: [], wordOverLimit: [], wrongWords: [],
       revealed: false, selfRating: '', displayMode: 'both', completed: false, startedAt: Date.now()
     };
     prepareSessionItem();
@@ -1258,7 +1504,7 @@
     const ids = placementItemIds();
     state.placement.pending = { itemIds: ids, index: 0, results: [] };
     activeSession = {
-      mode: 'placement', items: ids.map(getItem), index: 0, results: [], rate: 0.85,
+      mode: 'placement', items: ids.map(getItem), index: 0, results: [], rate: Number(state.settings.defaultRate) || 0.9,
       phase: 'choice', replays: 0, options: [], choiceAnswered: false,
       choiceCorrect: null, selectedOption: null, dictationInput: '',
       dictationResult: null, revealed: false, selfRating: '', displayMode: 'both', completed: false,
@@ -1277,7 +1523,7 @@
     }
     const items = due.map(error => getItem(error.itemId)).filter(Boolean);
     activeSession = {
-      mode: 'review', level: '复习', items, index: 0, results: [], rate: state.settings.defaultRate,
+      mode: 'review', level: '复习', items, index: 0, results: [], rate: Number(state.settings.defaultRate) || 0.9,
       phase: 'dictation', replays: 0, options: [], choiceAnswered: false,
       choiceCorrect: null, selectedOption: null, dictationInput: '',
       dictationResult: null, revealed: false, selfRating: '', displayMode: 'both', completed: false,
@@ -1292,6 +1538,74 @@
     return activeSession ? activeSession.items[activeSession.index] : null;
   }
 
+  function listeningChunkGroups(item) {
+    const source = Array.isArray(item.chunks) && item.chunks.length ? item.chunks : [item.en];
+    const groups = [];
+    let current = { text: '', indexes: [], words: 0 };
+    source.forEach((chunk, index) => {
+      const count = normalizeWord(chunk).split(' ').filter(Boolean).length;
+      if (!count) return;
+      if (current.indexes.length && (count > 5 || current.words + count > 5)) {
+        groups.push(current);
+        current = { text: '', indexes: [], words: 0 };
+      }
+      if (!current.indexes.length) current.text = chunk;
+      else current.text += ` ${chunk}`;
+      current.indexes.push(index);
+      current.words += count;
+      if (current.words >= 5) {
+        groups.push(current);
+        current = { text: '', indexes: [], words: 0 };
+      }
+    });
+    if (current.indexes.length) groups.push(current);
+    return groups.length ? groups : [{ text: item.en, indexes: [0], words: wordTokens(item).length }];
+  }
+
+  function rateButtonsHTML(rate) {
+    return [0.9, 0.75, 1, 1.25].map(value => `
+      <button class="rate-button ${Math.abs(rate - value) < 0.01 ? 'active' : ''}" type="button" data-action="set-rate" data-rate="${value}">${value}×${value === 0.9 ? ' 默认' : ''}</button>`).join('');
+  }
+
+  function renderWordDictation(session, item) {
+    const tokens = wordTokens(item);
+    const wrong = [];
+    const inputs = tokens.map((token, index) => {
+      const result = session.wordResults[index];
+      const overLimit = session.wordOverLimit[index];
+      const value = (session.wordInputs || [])[index] || '';
+      const overflowAt = String(token.target || '').length;
+      const statusClass = result === 'correct' ? 'correct locked' : (result === 'wrong' || overLimit) ? 'wrong' : '';
+      if (result === 'wrong') wrong.push(index);
+      return `
+        <div class="word-slot">
+          <input class="word-input ${statusClass} ${overLimit ? 'over-limit' : ''}" type="text" inputmode="text" autocomplete="off" autocapitalize="off" spellcheck="false"
+            data-word-input data-word-index="${index}" value="${escapeHTML(value)}"
+            ${result === 'correct' ? 'readonly' : ''} aria-label="第 ${index + 1} 个单词">
+          <span class="word-mirror" aria-hidden="true"><span>${escapeHTML(value.slice(0, overflowAt))}</span><span class="word-overflow">${escapeHTML(value.slice(overflowAt))}</span></span>
+          ${result === 'wrong' ? `<small class="word-correction">${escapeHTML(token.target)}</small>` : '<small class="word-correction"></small>'}
+        </div>`;
+    }).join('');
+    const wrongSummary = wrong.length
+      ? `<div class="wrong-word-panel"><strong>本轮错词</strong><span>${wrong.map(index => escapeHTML(tokens[index].target)).join(' · ')}</span></div>`
+      : '';
+    return `
+      <div class="listen-stage dictation-head">
+        <span class="listen-badge">${session.mode === 'review' ? '错题复习 · 每词听写' : '第 4 步 · 每词听写'}</span>
+        <button id="playOrb" class="play-orb" type="button" data-action="play-current" aria-label="播放当前听力">▶</button>
+        <p class="play-meta">每格写一个词。按空格会跳到下一格；写错的词保留在原格里，下一次只重写红色部分。</p>
+      </div>
+      <div class="audio-controls">
+        ${rateButtonsHTML(session.rate)}
+        <button class="ghost-button" type="button" data-action="stop-speech">停止</button>
+      </div>
+      <form class="word-dictation-form" data-form="dictation">
+        <div class="word-grid">${inputs}</div>
+        ${wrongSummary}
+        ${session.wordPassed ? '<div class="word-passed">本句通过</div>' : '<button class="btn btn-wide" type="submit">检查</button>'}
+      </form>`;
+  }
+
   function renderExercise() {
     const session = activeSession;
     if (!session) return renderListening();
@@ -1301,12 +1615,52 @@
     const progress = Math.round(session.index / session.items.length * 100);
     const level = getLevel(item.level);
     const modeLabel = session.mode === 'placement' ? '分级测试' : session.mode === 'review' ? '到期复习' : `${level.name} · 第 ${getUnit(session.unitId).number} 单元`;
-    const showChunkText = session.phase === 'shadow';
+    const showChunkText = session.phase === 'shadow' || (session.phase === 'listen' && session.listenStep === 'chunks');
     const displayMode = session.displayMode || 'both';
-    const chunkButtons = item.chunks.map((chunk, index) => `<button class="chunk-button" type="button" data-action="play-chunk" data-chunk="${index}">${showChunkText ? escapeHTML(chunk) : `第 ${index + 1} 块`}</button>`).join('');
+    const chunkGroups = listeningChunkGroups(item);
+    const chunkButtons = chunkGroups.map((group, index) => `<button class="chunk-button" type="button" data-action="play-listening-chunk" data-group="${index}">${showChunkText ? escapeHTML(group.text) : `第 ${index + 1} 块`}</button>`).join('');
 
     let stageHTML = '';
-    if (session.phase === 'choice') {
+    if (session.phase === 'listen') {
+      const step = session.listenStep || 'blind';
+      if (step === 'blind') {
+        stageHTML = `
+          <div class="listen-stage">
+            <span class="listen-badge">第 1 步 · 先听整句</span>
+            <button id="playOrb" class="play-orb" type="button" data-action="play-current" aria-label="播放当前听力">▶</button>
+            <p class="play-meta">先不看文字，完整听一遍。听完再显示英文。</p>
+          </div>
+          <div class="audio-controls">${rateButtonsHTML(session.rate)}<button class="ghost-button" type="button" data-action="stop-speech">停止</button></div>
+          <div class="button-row" style="justify-content:center">
+            <button class="btn" type="button" data-action="to-listen-text" ${session.blindHeard ? '' : 'disabled'}>我听完了，显示英文</button>
+          </div>`;
+      } else if (step === 'text') {
+        stageHTML = `
+          <div class="listen-stage">
+            <span class="listen-badge">第 2 步 · 看着英文再听一遍</span>
+            <div class="answer-block"><p class="answer-en">${escapeHTML(item.en)}</p></div>
+            <button id="playOrb" class="play-orb" type="button" data-action="play-current" aria-label="播放当前听力">▶</button>
+            <p class="play-meta">一边看英文一边听，留意连读和停顿。</p>
+          </div>
+          <div class="audio-controls">${rateButtonsHTML(session.rate)}<button class="ghost-button" type="button" data-action="stop-speech">停止</button></div>
+          <div class="button-row" style="justify-content:center">
+            <button class="btn" type="button" data-action="to-listen-chunks" ${session.textHeard ? '' : 'disabled'}>继续逐词块听</button>
+          </div>`;
+      } else {
+        stageHTML = `
+          <div class="listen-stage">
+            <span class="listen-badge">第 3 步 · 逐词块听</span>
+            <p class="play-meta">长句会按小词块分开听，每块之间停一下。</p>
+          </div>
+          <div class="chunk-row" aria-label="逐词块播放">${chunkButtons}</div>
+          <div class="button-row" style="justify-content:center">
+            <button class="btn btn-secondary" type="button" data-action="play-listening-chunks">按词块听一遍</button>
+          </div>
+          <div class="button-row" style="justify-content:center;margin-top:12px">
+            <button class="btn" type="button" data-action="to-dictation" ${session.chunksHeard ? '' : 'disabled'}>开始每词听写</button>
+          </div>`;
+      }
+    } else if (session.phase === 'choice') {
       const selectedIndex = session.selectedOption;
       stageHTML = `
         <div class="listen-stage">
@@ -1315,7 +1669,7 @@
           <p class="play-meta">已重播 ${session.replays} 次 · 最多建议三遍，仍不会就看答案并缩短回 L1</p>
         </div>
         <div class="audio-controls">
-          ${[0.65, 0.8, 1, 1.15].map(rate => `<button class="rate-button ${Math.abs(session.rate - rate) < 0.01 ? 'active' : ''}" type="button" data-action="set-rate" data-rate="${rate}">${rate}×</button>`).join('')}
+          ${rateButtonsHTML(session.rate)}
           <button class="ghost-button" type="button" data-action="stop-speech">停止</button>
         </div>
         <div class="chunk-row" aria-label="逐短语播放">${chunkButtons}</div>
@@ -1340,28 +1694,7 @@
               : '<button class="btn" type="button" data-action="to-dictation">进入听写</button>'}
           </div>` : ''}`;
     } else if (session.phase === 'dictation') {
-      const result = session.dictationResult;
-      stageHTML = `
-        <div class="listen-stage">
-          <span class="listen-badge">第 2 步 · 听写整块</span>
-          <button id="playOrb" class="play-orb" type="button" data-action="play-current" aria-label="播放当前听力">▶</button>
-          <p class="play-meta">已重播 ${session.replays} 次。写错可以重试；连续三遍仍不会，直接查看答案。</p>
-        </div>
-        <div class="audio-controls">
-          ${[0.65, 0.8, 1, 1.15].map(rate => `<button class="rate-button ${Math.abs(session.rate - rate) < 0.01 ? 'active' : ''}" type="button" data-action="set-rate" data-rate="${rate}">${rate}×</button>`).join('')}
-          <button class="ghost-button" type="button" data-action="stop-speech">停止</button>
-        </div>
-        <div class="chunk-row">${chunkButtons}</div>
-        <form class="dictation-box" data-form="dictation">
-          <input class="text-input" id="dictationInput" type="text" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="输入你听到的英文" value="${escapeHTML(session.dictationInput)}" ${session.revealed ? 'disabled' : ''}>
-          <button class="btn" type="submit" ${session.revealed ? 'disabled' : ''}>检查</button>
-        </form>
-        ${result ? `<div class="feedback ${result.correct ? 'correct' : 'wrong'}"><strong>${result.correct ? '听写正确。' : '还有差异。'}</strong> ${escapeHTML(result.detail || '')}</div>` : ''}
-        ${!session.revealed ? `
-          <div class="button-row" style="margin-top:13px">
-            <button class="btn btn-small btn-secondary" type="button" data-action="reveal-current">没听出，直接看答案</button>
-            ${result && result.correct ? '<button class="btn btn-small" type="button" data-action="to-shadow">查看答案并跟读</button>' : ''}
-          </div>` : ''}`;
+      stageHTML = renderWordDictation(session, item);
     } else {
       const result = session.dictationResult;
       stageHTML = `
@@ -1380,7 +1713,7 @@
           <button class="rate-button ${displayMode === 'none' ? 'active' : ''}" type="button" data-action="set-display" data-display="none">隐藏文本</button>
         </div>
         <div class="audio-controls">
-          ${[0.65, 0.8, 1, 1.15].map(rate => `<button class="rate-button ${Math.abs(session.rate - rate) < 0.01 ? 'active' : ''}" type="button" data-action="set-rate" data-rate="${rate}">${rate}×</button>`).join('')}
+          ${rateButtonsHTML(session.rate)}
         </div>
         <div class="chunk-row">${chunkButtons}</div>
         <p class="section-description" style="text-align:center">先跟读三遍，再遮住英文复述。这里记录自评，不做不可靠的自动发音打分。</p>
@@ -1452,32 +1785,41 @@
     const today = dateKey();
     const listening = Object.values(state.errors).map(error => Object.assign({}, error, { source: error.source || 'listening' }));
     const sentences = Object.values(state.sentenceErrors).map(error => Object.assign({}, error, { source: 'sentence' }));
-    const all = [...listening, ...sentences].sort((a, b) => (b.lastSeen || '').localeCompare(a.lastSeen || ''));
+    const words = Object.values(state.wordErrors).map(error => Object.assign({}, error, { source: 'word' }));
+    const all = [...listening, ...sentences, ...words].sort((a, b) => (b.lastSeen || '').localeCompare(a.lastSeen || ''));
     const due = all.filter(error => error.nextDue && error.nextDue <= today);
     const dueListening = listening.filter(error => error.nextDue && error.nextDue <= today);
     const dueSentences = sentences.filter(error => error.nextDue && error.nextDue <= today);
+    const dueWords = words.filter(error => error.inNotebook && error.nextDue && error.nextDue <= today);
     let list = all;
     if (errorFilter === 'due') list = due;
     if (errorFilter === 'listening') list = listening;
     if (errorFilter === 'sentences') list = sentences;
+    if (errorFilter === 'words') list = words;
     const cards = list.map(error => {
       const isSentence = error.source === 'sentence';
-      const detail = isSentence
-        ? `${error.wrongAnswer ? `上次翻译：${escapeHTML(error.wrongAnswer)} · ` : ''}累计重做标记 ${error.misses || 0} 次 · 下次复习 ${escapeHTML(error.nextDue || '—')}`
-        : `${error.wrongAnswer ? `上次答案：${escapeHTML(error.wrongAnswer)} · ` : ''}重播最多 ${error.replays || 0} 次 · 累计遗漏 ${error.misses || 0} 次 · 下次复习 ${escapeHTML(error.nextDue || '—')}`;
-      const actions = isSentence
-        ? `<button class="btn btn-small btn-secondary" type="button" data-action="review-sentence" data-item="${escapeHTML(error.itemId)}">重做这句</button>`
-        : `<button class="btn btn-small btn-soft" type="button" data-action="play-error" data-item="${escapeHTML(error.itemId)}">听一次</button><button class="btn btn-small btn-secondary" type="button" data-action="review-single" data-item="${escapeHTML(error.itemId)}">现在复习</button>`;
+      const isWord = error.source === 'word';
+      const detail = isWord
+        ? `来自：${escapeHTML(error.context || '听写')} · 连续写对 ${error.correctStreak || 0}/2 次 · 已写错 ${error.misses || 0} 次 · ${error.inNotebook ? `下次复习 ${escapeHTML(error.nextDue || '—')}` : '还在错词表里'}`
+        : isSentence
+          ? `${error.wrongAnswer ? `上次想到的中文：${escapeHTML(error.wrongAnswer)} · ` : ''}累计没翻对 ${error.misses || 0} 次 · 下次复习 ${escapeHTML(error.nextDue || '—')}`
+          : `${error.wrongAnswer ? `上次答案：${escapeHTML(error.wrongAnswer)} · ` : ''}重播最多 ${error.replays || 0} 次 · 累计遗漏 ${error.misses || 0} 次 · 下次复习 ${escapeHTML(error.nextDue || '—')}`;
+      const mainAction = isWord
+        ? ''
+        : isSentence
+          ? `<button class="btn btn-small btn-secondary" type="button" data-action="review-sentence" data-item="${escapeHTML(error.itemId)}">重做这句</button>`
+          : `<button class="btn btn-small btn-soft" type="button" data-action="play-error" data-item="${escapeHTML(error.itemId)}">听一次</button><button class="btn btn-small btn-secondary" type="button" data-action="review-single" data-item="${escapeHTML(error.itemId)}">现在复习</button>`;
+      const actions = mainAction + `<button class="btn btn-small btn-secondary" type="button" data-action="edit-error" data-source="${isWord ? 'word' : isSentence ? 'sentence' : 'listening'}" data-id="${escapeHTML(error.id || error.itemId)}">编辑</button>`;
       return `
-        <article class="card error-card ${isSentence ? 'sentence-error-card' : ''}">
+        <article class="card error-card ${isSentence ? 'sentence-error-card' : ''} ${isWord ? 'word-error-card' : ''}">
           <div>
-            <p class="error-en">${escapeHTML(error.en)}</p>
-            <p class="error-zh">${escapeHTML(error.zh)}</p>
+            <p class="error-en">${escapeHTML(isWord ? error.word : error.en)}</p>
+            <p class="error-zh">${escapeHTML(isWord ? (error.context || '') : error.zh)}</p>
             <p class="error-detail">${detail}</p>
             <div class="tag-row">
-              <span class="tag">${isSentence ? '中译英' : '听力'} · ${escapeHTML(error.level)} · 第 ${escapeHTML(getUnit(error.unitId) ? getUnit(error.unitId).number : 1)} 单元</span>
+              <span class="tag">${isWord ? '听写错词' : isSentence ? '看英文想中文' : '听力'} ${isWord ? '' : `· ${escapeHTML(error.level)} · 第 ${escapeHTML(getUnit(error.unitId) ? getUnit(error.unitId).number : 1)} 单元`}</span>
               ${(error.errorTypes || []).map(type => `<span class="tag danger">${escapeHTML(errorTypeLabel(type))}</span>`).join('')}
-              ${error.nextDue && error.nextDue <= today ? '<span class="tag danger">今日到期</span>' : '<span class="tag">已排期</span>'}
+              ${isWord ? (error.inNotebook ? (error.nextDue && error.nextDue <= today ? '<span class="tag danger">今日到期</span>' : '<span class="tag">已排期</span>') : '<span class="tag">错词表</span>') : (error.nextDue && error.nextDue <= today ? '<span class="tag danger">今日到期</span>' : '<span class="tag">已排期</span>')}
             </div>
           </div>
           <div class="button-row">${actions}</div>
@@ -1485,22 +1827,24 @@
     }).join('');
     const dueActions = `
       ${dueListening.length ? '<button class="btn btn-small btn-secondary" type="button" data-action="start-due-review">复习听力</button>' : ''}
-      ${dueSentences.length ? '<button class="btn btn-small btn-soft" type="button" data-action="review-sentence" data-item="' + escapeHTML(dueSentences[0].itemId) + '">重做句子</button>' : ''}`;
+      ${dueSentences.length ? '<button class="btn btn-small btn-soft" type="button" data-action="review-sentence" data-item="' + escapeHTML(dueSentences[0].itemId) + '">重做句子</button>' : ''}
+      ${dueWords.length ? '<button class="btn btn-small btn-secondary" type="button" data-action="open-task" data-target="listening">练听写错词</button>' : ''}`;
 
     return `
       <div class="view">
-        ${pageHeader('Review Center · 错题中心', '听力错误和句子问题放在一起', '没听清的内容和中译英里没把握的句子都会按日期再次出现。先重做，再查看记录。', `<button class="btn btn-secondary" type="button" data-action="export-errors">复制错题包</button>`)}
-        ${due.length ? `<div class="notice"><span>↻</span><div><strong>${due.length} 条已到期</strong>听力 ${dueListening.length} 条 · 句子 ${dueSentences.length} 条</div><div class="button-row">${dueActions}</div></div>` : '<div class="notice success"><span>✓</span><div><strong>今天没有到期内容</strong>新的听力错误和句子问题仍会自动排进复习。</div></div>'}
+        ${pageHeader('Review Center · 错题中心', '听力、句子和错词放在一起', '没听清的内容、没翻对的句子和听写错词都按日期再次出现。每张卡都可以手动修改。', `<button class="btn btn-secondary" type="button" data-action="export-errors">复制错题包</button>`)}
+        ${due.length ? `<div class="notice"><span>↻</span><div><strong>${due.length} 条已到期</strong>听力 ${dueListening.length} 条 · 句子 ${dueSentences.length} 条 · 错词 ${dueWords.length} 条</div><div class="button-row">${dueActions}</div></div>` : '<div class="notice success"><span>✓</span><div><strong>今天没有到期内容</strong>新的听力错误、句子问题和错词仍会自动排进复习。</div></div>'}
         <div class="toolbar">
           <div class="segmented" role="tablist" aria-label="错题筛选">
             <button class="${errorFilter === 'all' ? 'active' : ''}" type="button" data-action="filter-errors" data-filter="all">全部 ${all.length}</button>
             <button class="${errorFilter === 'due' ? 'active' : ''}" type="button" data-action="filter-errors" data-filter="due">今日到期 ${due.length}</button>
             <button class="${errorFilter === 'listening' ? 'active' : ''}" type="button" data-action="filter-errors" data-filter="listening">听力 ${listening.length}</button>
             <button class="${errorFilter === 'sentences' ? 'active' : ''}" type="button" data-action="filter-errors" data-filter="sentences">句子 ${sentences.length}</button>
+            <button class="${errorFilter === 'words' ? 'active' : ''}" type="button" data-action="filter-errors" data-filter="words">错词 ${words.length}</button>
           </div>
           <span class="section-description">总计 ${all.length} 条</span>
         </div>
-        ${cards ? `<div class="error-list">${cards}</div>` : `<section class="card empty-state"><span class="empty-icon">✓</span><strong>${all.length ? '这个筛选下暂无内容' : '错题中心还是空的'}</strong><p>完成听力练习或每日五句后，没掌握的内容会自动收集到这里。</p><button class="btn btn-soft" type="button" style="margin-top:12px" data-action="open-task" data-target="sentences">去做今日五句</button></section>`}
+        ${cards ? `<div class="error-list">${cards}</div>` : `<section class="card empty-state"><span class="empty-icon">✓</span><strong>${all.length ? '这个筛选下暂无内容' : '错题中心还是空的'}</strong><p>完成听力练习或每日句子后，没掌握的内容会自动收集到这里。</p><button class="btn btn-soft" type="button" style="margin-top:12px" data-action="open-task" data-target="sentences">去做今日十句</button></section>`}
       </div>`;
   }
 
@@ -1568,21 +1912,22 @@
       lines.push(`- ${session.date}｜${session.mode}｜${session.unitId || session.level || ''}｜准确率 ${session.accuracy}%｜完成 ${session.total} 项`);
     });
     lines.push('');
-    lines.push('## 每日五句');
+    lines.push('## 每日句子（看英文想中文）');
     recentDateKeys(days).forEach(key => {
       const plan = state.sentenceDays[key];
       if (!plan || !Array.isArray(plan.ids)) return;
-      const done = plan.ids.filter(id => plan.items && plan.items[id] && plan.items[id].selfRating === 'clear').length;
-      lines.push(`- ${key}：完成 ${done}/${plan.ids.length} 句`);
+      const done = plan.ids.filter(id => plan.items && plan.items[id] && plan.items[id].selfRating).length;
+      lines.push(`- ${key}：完成 ${done}/${Number(plan.target) || 10} 句`);
       plan.ids.forEach(id => {
         const record = plan.items && plan.items[id];
-        if (!record || (!record.attempts && !record.selfRating)) return;
-        const item = getItem(id);
+        if (!record || !record.selfRating) return;
+        const item = resolveSentenceItem(id);
         if (!item) return;
-        lines.push(`  - 中文：${item.zh}`);
-        lines.push(`    参考句：${item.en}`);
-        if (record.lastAttempt) lines.push(`    我的翻译：${record.lastAttempt}`);
-        lines.push(`    状态：${sentenceStatusLabel(record.selfRating)}；尝试 ${record.attempts || 0} 次`);
+        lines.push(`  - 英文：${item.en}`);
+        lines.push(`    中文意思：${item.zh}`);
+        if (record.meaningInput) lines.push(`    我写的中文：${record.meaningInput}`);
+        if (record.meaningScore != null) lines.push(`    关键词命中率：${record.meaningScore}%`);
+        lines.push(`    自评：${sentenceStatusLabel(record.selfRating)}`);
       });
     });
     if (!recentDateKeys(days).some(key => state.sentenceDays[key])) lines.push('- 本周没有保存的句子练习。');
@@ -1590,7 +1935,8 @@
     lines.push('## 当前错题与句子问题');
     const listeningErrors = Object.values(state.errors).sort((a, b) => (b.lastSeen || '').localeCompare(a.lastSeen || ''));
     const sentenceErrors = Object.values(state.sentenceErrors).sort((a, b) => (b.lastSeen || '').localeCompare(a.lastSeen || ''));
-    if (!listeningErrors.length && !sentenceErrors.length) lines.push('- 暂无错题。');
+    const wordErrors = Object.values(state.wordErrors).sort((a, b) => (b.lastSeen || '').localeCompare(a.lastSeen || ''));
+    if (!listeningErrors.length && !sentenceErrors.length && !wordErrors.length) lines.push('- 暂无错题。');
     listeningErrors.slice(0, 30).forEach((error, index) => {
       lines.push(`${index + 1}. [${error.level} / ${error.unitId}] ${error.en}＝${error.zh}`);
       lines.push(`   - 错误类型：${(error.errorTypes || []).map(errorTypeLabel).join('、')}`);
@@ -1598,11 +1944,17 @@
       lines.push(`   - 下次复习：${error.nextDue || '未排期'}`);
     });
     sentenceErrors.slice(0, 30).forEach((error, index) => {
-      lines.push(`${listeningErrors.length + index + 1}. [中译英 / ${error.level}] ${error.zh}`);
-      lines.push(`   - 参考句：${error.en}`);
-      lines.push(`   - 我的翻译：${error.wrongAnswer || '无记录'}`);
+      lines.push(`${listeningErrors.length + index + 1}. [看英文想中文] ${error.en}`);
+      lines.push(`   - 中文意思：${error.zh}`);
+      lines.push(`   - 我写的中文：${error.wrongAnswer || '无记录'}`);
       lines.push(`   - 问题类型：${(error.errorTypes || []).map(errorTypeLabel).join('、')}；标记次数：${error.misses || 0}`);
       lines.push(`   - 下次复习：${error.nextDue || '未排期'}`);
+    });
+    wordErrors.slice(0, 30).forEach((error, index) => {
+      lines.push(`${listeningErrors.length + sentenceErrors.length + index + 1}. [听写错词] ${error.word}`);
+      lines.push(`   - 来自：${error.context || ''}`);
+      lines.push(`   - 连续写对 ${error.correctStreak || 0}/2 次；已写错 ${error.misses || 0} 次`);
+      lines.push(`   - 错题本：${error.inNotebook ? '已进入，下次 ' + (error.nextDue || '未排期') : '还在错词表'}`);
     });
     lines.push('');
     lines.push('## 请 AI 重点帮我');
@@ -1615,7 +1967,8 @@
   function generateErrorPack() {
     const errors = Object.values(state.errors).sort((a, b) => (b.lastSeen || '').localeCompare(a.lastSeen || ''));
     const sentenceErrors = Object.values(state.sentenceErrors).sort((a, b) => (b.lastSeen || '').localeCompare(a.lastSeen || ''));
-    if (!errors.length && !sentenceErrors.length) return '# 英语错题包\n\n目前没有错题。';
+    const wordErrors = Object.values(state.wordErrors).sort((a, b) => (b.lastSeen || '').localeCompare(a.lastSeen || ''));
+    if (!errors.length && !sentenceErrors.length && !wordErrors.length) return '# 英语错题包\n\n目前没有错题。';
     const lines = ['# 英语错题包（发给 AI）', '', `导出日期：${dateKey()}`, '', '## 听力错误与词块', ''];
     if (!errors.length) lines.push('- 暂无听力错题。', '');
     errors.forEach(error => {
@@ -1628,16 +1981,25 @@
       lines.push('- 请解释：为什么没听出或写错；然后给 2 个更短练习。');
       lines.push('');
     });
-    lines.push('## 中译英句子问题', '');
+    lines.push('## 看英文想中文的问题', '');
     if (!sentenceErrors.length) lines.push('- 暂无句子问题。', '');
     sentenceErrors.forEach(error => {
       lines.push(`### ${error.zh}`);
       lines.push(`- 参考句：${error.en}`);
-      lines.push(`- 我的翻译：${error.wrongAnswer || '无'}`);
+      lines.push(`- 我写的中文：${error.wrongAnswer || '无'}`);
       lines.push(`- 等级与单元：${error.level} / ${error.unitId}`);
       lines.push(`- 问题类型：${(error.errorTypes || []).map(errorTypeLabel).join('、')}`);
       lines.push(`- 标记次数：${error.misses || 0}`);
       lines.push('- 请检查主谓、时态、连接和搭配，并给出一个更短的改句。');
+      lines.push('');
+    });
+    lines.push('## 听写错词', '');
+    if (!wordErrors.length) lines.push('- 暂无听写错词。', '');
+    wordErrors.forEach(error => {
+      lines.push(`### ${error.word}`);
+      lines.push(`- 来自：${error.context || '听写'}`);
+      lines.push(`- 连续写对：${error.correctStreak || 0}/2；写错次数：${error.misses || 0}`);
+      lines.push(`- 状态：${error.inNotebook ? '错题本，下次 ' + (error.nextDue || '未排期') : '错词表'}`);
       lines.push('');
     });
     return lines.join('\n');
@@ -1648,7 +2010,7 @@
     const sessions = state.sessions;
     const todaySentencePlan = state.sentenceDays[dateKey()];
     const todaySentenceDone = todaySentencePlan && Array.isArray(todaySentencePlan.ids)
-      ? todaySentencePlan.ids.filter(id => todaySentencePlan.items && todaySentencePlan.items[id] && todaySentencePlan.items[id].selfRating === 'clear').length
+      ? todaySentencePlan.ids.filter(id => todaySentencePlan.items && todaySentencePlan.items[id] && todaySentencePlan.items[id].selfRating).length
       : 0;
     const totalAttempts = sessions.reduce((sum, item) => sum + (Number(item.total) || 0), 0);
     const weightedCorrect = sessions.reduce((sum, item) => sum + (Number(item.correct) || 0), 0);
@@ -1697,7 +2059,7 @@
             </section>
             <section class="card quick-card">
               <h3>错题总览</h3>
-              <div class="stat-row"><span class="stat-label">今天完成的句子</span><span class="stat-number">${todaySentenceDone}<small>/${todaySentencePlan && todaySentencePlan.ids ? todaySentencePlan.ids.length : 5}</small></span></div>
+              <div class="stat-row"><span class="stat-label">今天完成的句子</span><span class="stat-number">${todaySentenceDone}<small>/${Number(todaySentencePlan && todaySentencePlan.target) || 10}</small></span></div>
               <div class="stat-row"><span class="stat-label">错题总数</span><span class="stat-number">${getCombinedErrorCount()}</span></div>
               <div class="stat-row"><span class="stat-label">今日到期</span><span class="stat-number">${getCombinedDueErrors()}</span></div>
               <button class="btn btn-soft btn-wide" type="button" style="margin-top:10px" data-action="open-task" data-target="errors">打开错题中心</button>
@@ -1732,7 +2094,7 @@
             </div>
             <label class="field-label">默认语速
               <select class="select-input" data-setting="defaultRate">
-                ${[0.65, 0.75, 0.8, 0.9, 1, 1.1, 1.15].map(rate => `<option value="${rate}" ${Math.abs(Number(state.settings.defaultRate) - rate) < 0.01 ? 'selected' : ''}>${rate}×</option>`).join('')}
+                ${[0.9, 0.75, 1, 1.25].map(rate => `<option value="${rate}" ${Math.abs(Number(state.settings.defaultRate) - rate) < 0.01 ? 'selected' : ''}>${rate}×${rate === 0.9 ? ' 默认' : ''}</option>`).join('')}
               </select>
             </label>
             <button class="btn ${offlineConfirmed ? 'btn-secondary' : ''}" type="button" data-action="confirm-offline-audio">${offlineConfirmed ? '重新记录断网播放测试' : '我已断网确认能够播放'}</button>
@@ -1781,7 +2143,7 @@
     const meta = $('.play-meta');
     if (!meta || !activeSession) return;
     if (activeSession.phase === 'choice') meta.textContent = `已重播 ${activeSession.replays} 次 · 最多建议三遍，仍不会就看答案并缩短回 L1`;
-    if (activeSession.phase === 'dictation') meta.textContent = `已重播 ${activeSession.replays} 次。写错可以重试；连续三遍仍不会，直接查看答案。`;
+    if (activeSession.phase === 'dictation') meta.textContent = `已重播 ${activeSession.replays} 次。空格会跳到下一格，下一次只重写红色的词。`;
   }
 
   async function playCurrentItem() {
@@ -1796,6 +2158,11 @@
     refreshReplayLabels();
     try {
       await playAudioFiles([audioPathFor(item.id)], activeSession.rate);
+      if (activeSession && activeSession.phase === 'listen') {
+        if (activeSession.listenStep === 'blind') activeSession.blindHeard = true;
+        if (activeSession.listenStep === 'text') activeSession.textHeard = true;
+        render();
+      }
     } catch (error) {
       showToast(error.message, 'error');
     }
@@ -1810,6 +2177,46 @@
     refreshReplayLabels();
     try {
       await playAudioFiles([audioPathFor(item.id, index)], activeSession.rate);
+    } catch (error) {
+      showToast(error.message, 'error');
+    }
+  }
+
+  async function playListeningChunkGroup(groupIndex) {
+    if (!activeSession) return;
+    const item = currentSessionItem();
+    const group = item ? listeningChunkGroups(item)[groupIndex] : null;
+    if (!group) return;
+    if (isSpeechPlaying) cancelSpeech();
+    activeSession.replays += 1;
+    try {
+      await playAudioFiles(group.indexes.map(index => audioPathFor(item.id, index)), activeSession.rate, 120);
+    } catch (error) {
+      showToast(error.message, 'error');
+    }
+  }
+
+  async function playListeningChunks() {
+    if (!activeSession || activeSession.phase !== 'listen' || activeSession.listenStep !== 'chunks') return;
+    if (isSpeechPlaying) {
+      cancelSpeech();
+      return;
+    }
+    const item = currentSessionItem();
+    if (!item) return;
+    const groups = listeningChunkGroups(item);
+    activeSession.replays += 1;
+    try {
+      for (let index = 0; index < groups.length; index += 1) {
+        if (!activeSession || activeSession.index !== activeSession.items.indexOf(item)) return;
+        const paths = groups[index].indexes.map(chunkIndex => audioPathFor(item.id, chunkIndex));
+        await playAudioFiles(paths, activeSession.rate, 120);
+        if (index < groups.length - 1) await new Promise(resolve => setTimeout(resolve, 400));
+      }
+      if (activeSession && currentSessionItem() === item) {
+        activeSession.chunksHeard = true;
+        render();
+      }
     } catch (error) {
       showToast(error.message, 'error');
     }
@@ -1861,33 +2268,38 @@
     const item = currentSentenceItem();
     if (!item) return;
     const record = getSentenceRecord(item.id);
-    record.draft = value;
+    record.meaningInput = value;
     record.updatedAt = new Date().toISOString();
     queueSave();
   }
 
-  function submitSentence(event) {
+  function scoreSentenceMeaning(item, answer) {
+    const keywords = Array.isArray(item.keywords) && item.keywords.length
+      ? item.keywords
+      : [String(item.zh || '').replace(/[，。！？、；：\s]/g, '')].filter(Boolean);
+    const normalized = String(answer || '').replace(/[，。！？、；：,.!?;:\s]/g, '');
+    const hits = keywords.filter(keyword => normalized.includes(String(keyword).replace(/[，。！？、；：,.!?;:\s]/g, ''))).length;
+    return {
+      hits,
+      total: keywords.length,
+      score: keywords.length ? Math.round(hits / keywords.length * 100) : 0
+    };
+  }
+
+  function submitSentenceScore(event) {
     event.preventDefault();
     const item = currentSentenceItem();
     if (!item) return;
-    const input = $('#sentenceDraft');
+    const input = $('#sentenceMeaningInput');
     const answer = input ? input.value.trim() : '';
-    if (!answer) {
-      showToast('先写下你的翻译，再核对参考句。', 'error');
-      if (input) input.focus();
-      return;
-    }
-    const today = dateKey();
-    const plan = ensureSentencePlan(today);
-    const record = getSentenceRecord(item.id, today);
-    if (!plan.startedAt) plan.startedAt = new Date().toISOString();
-    record.draft = answer;
-    record.lastAttempt = answer;
-    record.attempts = (Number(record.attempts) || 0) + 1;
-    record.referenceShown = true;
-    record.selfRating = '';
-    record.submittedAt = new Date().toISOString();
-    record.updatedAt = record.submittedAt;
+    const record = getSentenceRecord(item.id, dateKey());
+    const result = scoreSentenceMeaning(item, answer);
+    record.meaningInput = answer;
+    record.meaningHits = result.hits;
+    record.meaningTotal = result.total;
+    record.meaningScore = result.score;
+    record.meaningCheckedAt = new Date().toISOString();
+    record.updatedAt = record.meaningCheckedAt;
     queueSave();
     render();
   }
@@ -1895,19 +2307,12 @@
   function revealSentenceReference() {
     const item = currentSentenceItem();
     if (!item) return;
-    const input = $('#sentenceDraft');
-    const answer = input ? input.value.trim() : '';
     const today = dateKey();
     const plan = ensureSentencePlan(today);
     const record = getSentenceRecord(item.id, today);
     if (!plan.startedAt) plan.startedAt = new Date().toISOString();
-    record.draft = answer;
-    record.lastAttempt = answer;
-    record.attempts = (Number(record.attempts) || 0) + 1;
     record.referenceShown = true;
-    record.selfRating = '';
-    record.submittedAt = new Date().toISOString();
-    record.updatedAt = record.submittedAt;
+    record.updatedAt = new Date().toISOString();
     queueSave();
     render();
   }
@@ -1921,10 +2326,9 @@
     const reviewing = Boolean(activeSentenceReviewId);
     record.selfRating = rating;
     record.updatedAt = new Date().toISOString();
+    record.referenceShown = true;
     if (rating === 'clear') {
       promoteSentenceReview(item);
-      record.referenceShown = true;
-      record.draft = '';
       if (reviewing) {
         activeSentenceReviewId = '';
         queueSave();
@@ -1932,40 +2336,107 @@
         showToast('这句已重做通过，下次复习日期已经更新。', 'success');
         return;
       }
-      const completed = finishSentenceTaskIfComplete(today);
-      const nextIndex = plan.ids.findIndex((id, index) => {
-        if (index <= activeSentenceIndex) return false;
-        const candidate = plan.items[id];
-        return !(candidate && candidate.selfRating === 'clear');
-      });
-      activeSentenceIndex = nextIndex >= 0 ? nextIndex : plan.ids.length;
-      queueSave();
-      render();
-      if (completed) showToast('今日五句完成，对应的句子任务也已经记下。', 'success');
-      return;
+    } else {
+      addOrUpdateSentenceError(item, rating, record);
+      if (reviewing) {
+        activeSentenceReviewId = '';
+        queueSave();
+        setView('errors');
+        showToast('这句已经放回错题，下次还会再出现。', 'success');
+        return;
+      }
     }
-    addOrUpdateSentenceError(item, rating, record);
-    record.draft = '';
-    record.referenceShown = false;
+    const completed = finishSentenceTaskIfComplete(today);
+    const nextIndex = plan.ids.findIndex((id, index) => {
+      if (index <= activeSentenceIndex) return false;
+      const candidate = plan.items[id];
+      return !(candidate && candidate.selfRating);
+    });
+    activeSentenceIndex = nextIndex >= 0 ? nextIndex : plan.ids.length;
     queueSave();
     render();
-    showToast(reviewing ? '这句还需要继续重做。' : '这句已经放进错题，请重新写一遍。', 'success');
-    setTimeout(() => $('#sentenceDraft') && $('#sentenceDraft').focus(), 0);
+    if (completed) showToast('今日十句完成，对应的句子任务也已经记下。', 'success');
+  }
+
+  function focusNextWordInput(index) {
+    const inputs = $$('[data-word-input]');
+    const next = inputs.find((input, candidateIndex) => candidateIndex > index && !input.readOnly);
+    if (next) {
+      next.focus();
+      next.select();
+    }
+  }
+
+  function updateWordInput(input) {
+    if (!activeSession) return;
+    const index = Number(input.dataset.wordIndex);
+    const item = currentSessionItem();
+    const token = item ? wordTokens(item)[index] : null;
+    if (!token) return;
+    const value = input.value;
+    activeSession.wordInputs[index] = value;
+    const overLimit = value.length > token.target.length;
+    activeSession.wordOverLimit[index] = overLimit;
+    input.classList.toggle('over-limit', overLimit);
+    const mirror = input.parentElement ? input.parentElement.querySelector('.word-mirror') : null;
+    if (mirror) {
+      mirror.children[0].textContent = value.slice(0, token.target.length);
+      mirror.children[1].textContent = value.slice(token.target.length);
+    }
+    if (value && normalizeWord(value) === token.target) setTimeout(() => focusNextWordInput(index), 0);
+  }
+
+  function handleWordKeydown(event) {
+    if (!event.target.matches('[data-word-input]') || event.key !== ' ') return;
+    event.preventDefault();
+    const index = Number(event.target.dataset.wordIndex);
+    updateWordInput(event.target);
+    focusNextWordInput(index);
   }
 
   function submitDictation(event) {
     event.preventDefault();
-    if (!activeSession || activeSession.phase !== 'dictation' || activeSession.revealed) return;
+    if (!activeSession || activeSession.phase !== 'dictation' || activeSession.wordPassed) return;
+    const session = activeSession;
     const item = currentSessionItem();
-    const input = $('#dictationInput');
-    activeSession.dictationInput = input ? input.value : activeSession.dictationInput;
-    const analysis = analyzeDictation(activeSession.dictationInput, item.en);
-    activeSession.dictationResult = analysis;
-    recordDictation(item, activeSession.dictationInput, analysis, activeSession.replays);
+    const tokens = wordTokens(item);
+    session.wordInputs = tokens.map((token, index) => {
+      const input = $('[data-word-input][data-word-index="' + index + '"]');
+      return input ? input.value : (session.wordInputs[index] || '');
+    });
+    session.dictationChecks = (session.dictationChecks || 0) + 1;
+    session.wordResults = tokens.map((token, index) => {
+      if (session.wordResults[index] === 'correct') return 'correct';
+      const value = session.wordInputs[index] || '';
+      const correct = Boolean(value) && normalizeWord(value) === token.target && value.length <= token.target.length;
+      recordWordCheck(item, token.target, correct);
+      return correct ? 'correct' : 'wrong';
+    });
+    session.wordOverLimit = tokens.map((token, index) => String(session.wordInputs[index] || '').length > token.target.length);
+    session.wrongWords = tokens.filter((token, index) => session.wordResults[index] === 'wrong').map(token => token.target);
+    const allCorrect = session.wordResults.every(result => result === 'correct');
+    const userText = session.wordInputs.join(' ').trim();
+    recordWordDictationAttempt(item, allCorrect, userText, session.replays);
+    if (allCorrect) {
+      session.wordPassed = true;
+      pushCurrentResult('clear');
+      queueSave();
+      render();
+      setTimeout(() => {
+        if (activeSession === session && session.index === session.items.indexOf(item)) nextItem();
+      }, 900);
+      return;
+    }
+    queueSave();
     render();
+    const wrongCount = session.wordResults.filter(result => result === 'wrong').length;
+    showToast('还有 ' + wrongCount + ' 个词要重写，绿色的已经锁定。', 'error');
     setTimeout(() => {
-      const nextInput = $('#dictationInput');
-      if (nextInput && !analysis.correct) nextInput.focus();
+      const firstWrong = $('.word-input.wrong:not([readonly])');
+      if (firstWrong) {
+        firstWrong.focus();
+        firstWrong.select();
+      }
     }, 0);
   }
 
@@ -1988,13 +2459,11 @@
   function pushCurrentResult(selfRating = '') {
     if (!activeSession) return;
     const item = currentSessionItem();
-    const dictationCorrect = activeSession.mode === 'review'
-      ? Boolean(activeSession.dictationResult && activeSession.dictationResult.correct)
-      : Boolean(activeSession.dictationResult && activeSession.dictationResult.correct);
-    const choiceCorrect = activeSession.mode === 'review' ? true : Boolean(activeSession.choiceCorrect);
-    const correct = activeSession.mode === 'placement'
-      ? choiceCorrect
-      : (activeSession.mode === 'review' ? dictationCorrect : choiceCorrect && dictationCorrect);
+    const dictationCorrect = activeSession.mode === 'placement'
+      ? true
+      : Boolean(activeSession.wordResults && activeSession.wordResults.length && activeSession.wordResults.every(result => result === 'correct'));
+    const choiceCorrect = activeSession.mode === 'placement' ? Boolean(activeSession.choiceCorrect) : true;
+    const correct = activeSession.mode === 'placement' ? choiceCorrect : dictationCorrect;
     const result = {
       itemId: item.id,
       level: item.level,
@@ -2004,7 +2473,7 @@
       correct,
       replays: activeSession.replays,
       selfRating,
-      userAnswer: activeSession.dictationInput || ''
+      userAnswer: (activeSession.wordInputs || []).join(' ').trim() || activeSession.dictationInput || ''
     };
     activeSession.results.push(result);
     if (activeSession.mode === 'placement') {
@@ -2185,6 +2654,64 @@
     showToast('学习数据已清空。', 'success');
   }
 
+  function openEditError(source, id) {
+    const error = source === 'word' ? state.wordErrors[id]
+      : source === 'sentence' ? state.sentenceErrors[id]
+        : state.errors[id];
+    if (!error) return;
+    const isWord = source === 'word';
+    const body = isWord
+      ? `
+        <div class="card-body" style="padding:0">
+          <label class="field-label">单词<input class="text-input" id="editErrorWord" value="${escapeHTML(error.word || '')}"></label>
+          <label class="field-label">来自哪句话<textarea class="text-area" id="editErrorContext" style="min-height:90px">${escapeHTML(error.context || '')}</textarea></label>
+          <label class="field-label">中文提示<input class="text-input" id="editErrorZh" value="${escapeHTML(error.zh || '')}"></label>
+        </div>`
+      : `
+        <div class="card-body" style="padding:0">
+          <label class="field-label">英文<textarea class="text-area" id="editErrorEn" style="min-height:100px">${escapeHTML(error.en || '')}</textarea></label>
+          <label class="field-label">中文<input class="text-input" id="editErrorZh" value="${escapeHTML(error.zh || '')}"></label>
+        </div>`;
+    openModal('编辑错题', body,
+      `<button class="btn btn-secondary" type="button" data-action="close-modal">取消</button><button class="btn" type="button" data-action="save-edit-error" data-source="${source}" data-id="${escapeHTML(id)}">保存修改</button>`);
+  }
+
+  function saveEditedError(source, id) {
+    const isWord = source === 'word';
+    const error = isWord ? state.wordErrors[id]
+      : source === 'sentence' ? state.sentenceErrors[id]
+        : state.errors[id];
+    if (!error) return;
+    if (isWord) {
+      const wordInput = $('#editErrorWord');
+      const contextInput = $('#editErrorContext');
+      const zhInput = $('#editErrorZh');
+      if (wordInput && wordInput.value.trim()) {
+        error.word = wordInput.value.trim();
+        error.en = error.word;
+      }
+      if (contextInput) error.context = contextInput.value.trim();
+      if (zhInput) error.zh = zhInput.value.trim();
+    } else {
+      const enInput = $('#editErrorEn');
+      const zhInput = $('#editErrorZh');
+      if (enInput) error.en = enInput.value.trim();
+      if (zhInput) error.zh = zhInput.value.trim();
+    }
+    error.lastEdited = new Date().toISOString();
+    if (isWord) {
+      const newKey = normalizeWord(error.word);
+      if (newKey && newKey !== id) {
+        state.wordErrors[newKey] = Object.assign({}, state.wordErrors[newKey] || {}, error, { id: newKey });
+        delete state.wordErrors[id];
+      }
+    }
+    queueSave();
+    closeModal();
+    render();
+    showToast('错题内容已修改。', 'success');
+  }
+
   async function handleAction(action, target, event) {
     if (!action) return;
     if (action === 'close-modal') {
@@ -2202,18 +2729,36 @@
     if (action === 'play-level-example') {
       const level = getLevel(activeLevel);
       if (level) {
-        try { await playAudioFiles([audioPathFor(level.units[0].items[0].id)], level.defaultRate); } catch (error) { showToast(error.message, 'error'); }
+        try { await playAudioFiles([audioPathFor(level.units[0].items[0].id)], Number(state.settings.defaultRate) || 0.9); } catch (error) { showToast(error.message, 'error'); }
       }
       return;
     }
     if (action === 'play-current') { playCurrentItem(); return; }
     if (action === 'stop-speech' || action === 'play-error') { if (action === 'stop-speech') { cancelSpeech(); return; } if (isSpeechPlaying) { cancelSpeech(); return; } playItemById(target.dataset.item); return; }
     if (action === 'play-chunk') { playSingleChunk(Number(target.dataset.chunk)); return; }
-    if (action === 'set-rate') { if (!activeSession) return; cancelSpeech(); activeSession.rate = Number(target.dataset.rate) || 1; render(); return; }
+    if (action === 'play-listening-chunk') { playListeningChunkGroup(Number(target.dataset.group)); return; }
+    if (action === 'play-listening-chunks') { playListeningChunks(); return; }
+    if (action === 'set-rate') {
+      if (!activeSession) return;
+      const rate = Number(target.dataset.rate) || 0.9;
+      cancelSpeech();
+      activeSession.rate = rate;
+      state.settings.defaultRate = rate;
+      queueSave();
+      render();
+      return;
+    }
     if (action === 'set-display') { if (!activeSession) return; activeSession.displayMode = target.dataset.display || 'both'; render(); return; }
     if (action === 'answer-choice') { answerChoice(Number(target.dataset.option)); return; }
     if (action === 'show-sentence-reference') { revealSentenceReference(); return; }
     if (action === 'rate-sentence') { rateSentence(target.dataset.rating || 'fuzzy'); return; }
+    if (action === 'extend-sentence-plan') {
+      appendSentenceInstances(dateKey(), 5);
+      prepareSentenceView();
+      queueSave();
+      render();
+      return;
+    }
     if (action === 'review-sentence') {
       activeSentenceReviewId = target.dataset.item || '';
       activeSentenceIndex = 0;
@@ -2225,7 +2770,32 @@
       setView('errors');
       return;
     }
-    if (action === 'to-dictation') { if (!activeSession) return; activeSession.phase = 'dictation'; render(); setTimeout(() => $('#dictationInput') && $('#dictationInput').focus(), 0); return; }
+    if (action === 'to-listen-text') {
+      if (!activeSession || !activeSession.blindHeard) return;
+      activeSession.listenStep = 'text';
+      activeSession.textHeard = false;
+      render();
+      playCurrentItem();
+      return;
+    }
+    if (action === 'to-listen-chunks') {
+      if (!activeSession || !activeSession.textHeard) return;
+      activeSession.listenStep = 'chunks';
+      activeSession.chunksHeard = false;
+      render();
+      playListeningChunks();
+      return;
+    }
+    if (action === 'to-dictation') {
+      if (!activeSession || !activeSession.chunksHeard) return;
+      activeSession.phase = 'dictation';
+      render();
+      setTimeout(() => {
+        const first = $('[data-word-input]');
+        if (first) first.focus();
+      }, 0);
+      return;
+    }
     if (action === 'reveal-current') { revealCurrentAnswer(); return; }
     if (action === 'to-shadow') { if (!activeSession) return; activeSession.phase = 'shadow'; activeSession.revealed = true; render(); return; }
     if (action === 'self-rate') { selfRateCurrent(target.dataset.rating); return; }
@@ -2241,6 +2811,8 @@
     if (action === 'return-listening') { activeSession = null; setView('listening'); return; }
     if (action === 'retry-unit') { activeSession = null; startSession(target.dataset.unit, 'unit'); return; }
     if (action === 'filter-errors') { errorFilter = target.dataset.filter; render(); return; }
+    if (action === 'edit-error') { openEditError(target.dataset.source, target.dataset.id); return; }
+    if (action === 'save-edit-error') { saveEditedError(target.dataset.source, target.dataset.id); return; }
     if (action === 'review-single') { startReviewForItem(target.dataset.item); return; }
     if (action === 'export-errors') { copyText(generateErrorPack(), '错题包已复制，可以直接发给 AI。'); return; }
     if (action === 'copy-weekly-report') {
@@ -2444,14 +3016,11 @@
       const unit = getUnit('L1-U1');
       while (activeSession && !activeSession.completed) {
         const item = currentSessionItem();
-        activeSession.choiceAnswered = true;
-        activeSession.choiceCorrect = true;
-        recordChoice(item, true, item.zh, 0);
         activeSession.phase = 'dictation';
-        activeSession.dictationInput = item.en;
-        activeSession.dictationResult = analyzeDictation(item.en, item.en);
-        recordDictation(item, item.en, activeSession.dictationResult, 0);
-        activeSession.phase = 'shadow';
+        const tokens = wordTokens(item);
+        activeSession.wordInputs = tokens.map(token => token.target);
+        activeSession.wordResults = tokens.map(() => 'correct');
+        recordWordDictationAttempt(item, true, item.en, 0);
         pushCurrentResult('clear');
         activeSession.index += 1;
         if (activeSession.index >= activeSession.items.length) finishSession();
@@ -2462,18 +3031,40 @@
       return `准确率 ${state.unitProgress['L1-U1'].bestAccuracy}% · ${unit.items.length} 项`;
     });
 
-    await record('听写正确后进入跟读与复述不会报错', async () => {
+    await record('听力按裸听、看文本、逐词块、听写固定顺序进行', async () => {
       startSession('L1-U1', 'unit');
       const item = currentSessionItem();
-      activeSession.phase = 'shadow';
-      activeSession.revealed = true;
-      activeSession.displayMode = 'both';
-      activeSession.dictationInput = item.en;
-      activeSession.dictationResult = analyzeDictation(item.en, item.en);
-      const html = renderExercise();
-      assert(html.includes('第 3 步 · 跟读与复述'), '没有进入跟读页面');
-      assert(html.includes('中英'), '显示模式按钮缺失');
-      return `${item.id} · 跟读页正常`;
+      assert(activeSession.phase === 'listen' && activeSession.listenStep === 'blind', '没有先裸听');
+      let html = renderExercise();
+      assert(html.includes('第 1 步 · 先听整句'), '缺少裸听步骤');
+      activeSession.blindHeard = true;
+      activeSession.listenStep = 'text';
+      html = renderExercise();
+      assert(html.includes('第 2 步 · 看着英文再听一遍'), '缺少看文本听');
+      activeSession.textHeard = true;
+      activeSession.listenStep = 'chunks';
+      html = renderExercise();
+      assert(html.includes('第 3 步 · 逐词块听'), '缺少逐词块听');
+      activeSession.chunksHeard = true;
+      activeSession.phase = 'dictation';
+      activeSession.wordInputs = wordTokens(item).map(() => '');
+      activeSession.wordResults = wordTokens(item).map(() => null);
+      html = renderExercise();
+      assert(html.includes('第 4 步 · 每词听写'), '缺少逐词听写');
+      assert((html.match(/data-word-input/g) || []).length === wordTokens(item).length, '听写格数量不对');
+      return `${item.id} · 四步顺序正确`;
+    });
+
+    await record('听力默认 0.9 倍并记住上次语速', async () => {
+      state.settings.defaultRate = 0.9;
+      startSession('L1-U1', 'unit');
+      assert(Math.abs(activeSession.rate - 0.9) < 0.01, `默认语速为 ${activeSession.rate}`);
+      await handleAction('set-rate', { dataset: { rate: '1.25' } }, {});
+      assert(Math.abs(state.settings.defaultRate - 1.25) < 0.01, '语速选择没有保存');
+      activeSession = null;
+      startSession('L1-U1', 'unit');
+      assert(Math.abs(activeSession.rate - 1.25) < 0.01, '重新进入后没有沿用上次语速');
+      return '默认 0.9 · 切到 1.25 后记住';
     });
 
     await record('分级测试按逐级表现推荐等级', async () => {
@@ -2516,47 +3107,184 @@
       return `下次复习 ${state.errors[item.id].nextDue}`;
     });
 
-    await record('每日五句固定抽取并为句子错题安排复习', async () => {
-      const key = '2027-01-08';
+    await record('每日至少十句从易到难且固定不变', async () => {
+      state.sentenceDays = {};
+      state.sentenceAdaptive = { level: 1, lastPlanDate: '', lastAccuracy: null, lastAdjustment: '' };
+      const key = '2030-01-08';
       const first = ensureSentencePlan(key);
       const ids = first.ids.slice();
-      assert(ids.length === 5, `句子数量 ${ids.length}`);
-      assert(new Set(ids).size === 5, '当日五句存在重复');
+      assert(ids.length === 10, `句子数量 ${ids.length}`);
+      assert(new Set(ids).size === 10, '当日十句存在重复');
+      const stages = ids.map(id => resolveSentenceItem(id).stage);
+      assert(stages.every((stage, index) => index === 0 || stage >= stages[index - 1]), '句子没有从易到难排列');
       const second = ensureSentencePlan(key);
       assert(second.ids.join(',') === ids.join(','), '重复打开后题目发生变化');
-      const item = getItem(ids[0]);
-      const record = { lastAttempt: 'My answer needs work.' };
+      appendSentenceInstances(key, 5, second);
+      assert(second.ids.length === 15, '超过十句后不能继续增加');
+      const item = resolveSentenceItem(ids[0]);
+      const record = { meaningInput: '我只想到一部分' };
       addOrUpdateSentenceError(item, 'unclear', record);
-      assert(state.sentenceErrors[item.id], '句子问题未进入统一错题');
-      assert(state.sentenceErrors[item.id].nextDue === addDays(dateKey(), 1), '句子问题未排到次日');
-      assert(getSentenceErrors(addDays(dateKey(), 1)).some(error => error.itemId === item.id), '到期句子问题没有出现');
+      const errorKey = sentenceErrorKey(item);
+      assert(state.sentenceErrors[errorKey], '句子问题未进入统一错题');
+      assert(state.sentenceErrors[errorKey].nextDue === addDays(dateKey(), 1), '句子问题未排到次日');
+      assert(getSentenceErrors(addDays(dateKey(), 1)).some(error => error.id === errorKey), '到期句子问题没有出现');
       promoteSentenceReview(item);
-      assert(state.sentenceErrors[item.id].nextDue === addDays(dateKey(), 3), '句子重做通过后未推进复习');
-      return `${ids.join('、')} · 下次 ${state.sentenceErrors[item.id].nextDue}`;
+      assert(state.sentenceErrors[errorKey].nextDue === addDays(dateKey(), 3), '句子重做通过后未推进复习');
+      return `${ids.length} 句 → ${second.ids.length} 句 · 难度 ${stages.join(',')}`;
     });
 
-    await record('五句全部掌握后完成对应任务并保留已有用时', async () => {
-      const key = '2027-01-08';
+    await record('十句全部练完后完成对应任务并保留已有用时', async () => {
+      const key = '2030-01-08';
       const plan = ensureSentencePlan(key);
       plan.ids.forEach(id => {
         plan.items[id] = Object.assign({}, plan.items[id] || {}, { selfRating: 'clear' });
       });
       plan.completedAt = '';
       const day = getTaskDay(key);
-      day.tasks['winter-grammar'] = { done: false, actualMinutes: 23 };
+      const sentenceTask = tasksForMode(getModeForDate(key)).find(task => task.action === 'sentences');
+      day.tasks[sentenceTask.id] = { done: false, actualMinutes: 23 };
       const completed = finishSentenceTaskIfComplete(key);
-      assert(completed, '五句完成后未返回完成状态');
-      assert(day.tasks['winter-grammar'].done, '对应句子任务未标记完成');
-      assert(day.tasks['winter-grammar'].actualMinutes === 23, '已有实际用时被覆盖');
-      return `${plan.ids.length} 句 · 保留 23 分钟`;
+      assert(completed, '十句完成后未返回完成状态');
+      assert(day.tasks[sentenceTask.id].done, '对应句子任务未标记完成');
+      assert(day.tasks[sentenceTask.id].actualMinutes === 23, '已有实际用时被覆盖');
+      const progress = sentencePlanProgress(key);
+      assert(progress.done === 15 && progress.total === 10, `超过十句的计数异常：${progress.done}/${progress.total}`);
+      return `完成 ${progress.done}/${progress.total} · 保留 23 分钟`;
+    });
+
+    await record('每日句子先隐藏中文并可计算关键词命中率', async () => {
+      const today = dateKey();
+      state.sentenceDays = {};
+      state.sentenceAdaptive = { level: 1, lastPlanDate: '', lastAccuracy: null, lastAdjustment: '先从短句开始。' };
+      const plan = ensureSentencePlan(today);
+      activeSentenceReviewId = '';
+      activeSentenceIndex = 0;
+      const item = resolveSentenceItem(plan.ids[0]);
+      let html = renderSentences();
+      assert(html.includes(item.en), '没有显示英文句子');
+      assert(!html.includes(item.zh), '点开中文前就暴露了中文答案');
+      assert(html.includes('看中文'), '缺少看中文按钮');
+      const meaning = scoreSentenceMeaning(item, item.zh);
+      assert(meaning.score === 100, `关键词命中率异常：${meaning.score}`);
+      getSentenceRecord(item.id).referenceShown = true;
+      html = renderSentences();
+      assert(html.includes(item.zh), '点开中文后没有显示对照');
+      return `${item.en} → 关键词 ${meaning.hits}/${meaning.total}`;
+    });
+
+    await record('每日句子按最近表现升半档或降一档', async () => {
+      const makeDay = (rating) => ({
+        ids: Array.from({ length: 10 }, (_, index) => 'mock-' + index),
+        items: Object.fromEntries(Array.from({ length: 10 }, (_, index) => ['mock-' + index, { selfRating: rating }]))
+      });
+      state.sentenceDays = { '2031-01-06': makeDay('clear') };
+      state.sentenceAdaptive = { level: 1, lastPlanDate: '', lastAccuracy: null, lastAdjustment: '' };
+      let adaptive = ensureSentenceAdaptive('2031-01-07');
+      assert(adaptive.level === 1.5, `高正确率没有升半档：${adaptive.level}`);
+      assert(adaptive.lastAdjustment.includes('往上调了半档'), '升级说明不清楚');
+      state.sentenceDays = { '2031-01-07': makeDay('fuzzy') };
+      state.sentenceAdaptive = { level: 3, lastPlanDate: '', lastAccuracy: null, lastAdjustment: '' };
+      adaptive = ensureSentenceAdaptive('2031-01-08');
+      assert(adaptive.level === 2, `低正确率没有降一档：${adaptive.level}`);
+      assert(adaptive.lastAdjustment.includes('降一档'), '降级说明不清楚');
+      return '80% 以上升半档 · 60% 以下降一档';
+    });
+
+    await record('听写错词两次仍错才进入复习且两次写对移出', async () => {
+      state.wordErrors = {};
+      const item = getItem('L1-U1-01');
+      recordWordCheck(item, 'travel', false);
+      assert(state.wordErrors.travel && state.wordErrors.travel.misses === 1, '第一次错词没有留在错词表');
+      assert(!state.wordErrors.travel.inNotebook, '第一次写错就过早进入错题本');
+      recordWordCheck(item, 'travel', false);
+      assert(state.wordErrors.travel.inNotebook, '第二次仍错没有进入错题本');
+      assert(state.wordErrors.travel.nextDue === addDays(dateKey(), 1), '错词没有排到次日复习');
+      recordWordCheck(item, 'travel', true);
+      assert(state.wordErrors.travel && state.wordErrors.travel.correctStreak === 1, '第一次写对不应立刻移出');
+      recordWordCheck(item, 'travel', true);
+      assert(!state.wordErrors.travel, '连续两次写对后没有移出错词表');
+      return '错一次留在错词表 · 连续错两次进复习 · 连续对两次移出';
+    });
+
+    await record('每词一格、正确锁定、错误保留并显示正确拼写', async () => {
+      state.wordErrors = {};
+      startSession('L3-U1', 'unit');
+      const item = currentSessionItem();
+      const tokens = wordTokens(item);
+      activeSession.phase = 'dictation';
+      activeSession.wordInputs = tokens.map((token, index) => index === 0 ? token.target : (index === 1 ? 'wrong' : token.target + 'x'));
+      activeSession.wordResults = tokens.map((result, index) => index === 0 ? 'correct' : 'wrong');
+      activeSession.wordOverLimit = tokens.map((token, index) => index > 1);
+      const html = renderExercise();
+      assert((html.match(/data-word-input/g) || []).length === tokens.length, '单词格数量与句子不一致');
+      assert(html.includes('readonly'), '正确单词没有锁定');
+      assert(html.includes('word-correction') && html.includes(tokens[1].target), '错误格下没有显示正确拼写');
+      assert(html.includes('over-limit') && html.includes('word-overflow'), '超长字符没有立即标红');
+      return `${tokens.length} 个独立词格 · 绿格锁定 · 红格保留`;
+    });
+
+    await record('空格跳格、超长标红、二次只改红格并自动通过', async () => {
+      state.wordErrors = {};
+      startSession('L3-U1', 'unit');
+      const item = currentSessionItem();
+      const tokens = wordTokens(item);
+      activeSession.phase = 'dictation';
+      render();
+      const firstInput = $('[data-word-input][data-word-index="0"]');
+      firstInput.value = tokens[0].target + 'x';
+      updateWordInput(firstInput);
+      assert(firstInput.classList.contains('over-limit'), '超长输入没有立即变红');
+      assert(firstInput.parentElement.querySelector('.word-overflow').textContent === 'x', '多余字符没有单独标红');
+      focusNextWordInput(0);
+      assert(document.activeElement && document.activeElement.dataset.wordIndex === '1', '没有跳到下一格');
+      tokens.forEach((token, index) => {
+        const input = $('[data-word-input][data-word-index="' + index + '"]');
+        input.value = index === 0 ? 'wrong' : token.target;
+      });
+      submitDictation({ preventDefault() {} });
+      assert(activeSession.wordResults[0] === 'wrong', '错词没有标红');
+      assert(activeSession.wordResults.slice(1).every(result => result === 'correct'), '正确词没有标绿');
+      assert($('[data-word-input][data-word-index="1"]').readOnly, '正确词没有锁定');
+      assert($('[data-word-input][data-word-index="0"]').value === 'wrong', '错词内容没有保留');
+      assert($('[data-word-input][data-word-index="0"]').parentElement.querySelector('.word-correction').textContent === tokens[0].target, '没有显示正确拼写');
+      const wrongInput = $('[data-word-input][data-word-index="0"]');
+      wrongInput.value = tokens[0].target;
+      updateWordInput(wrongInput);
+      submitDictation({ preventDefault() {} });
+      assert(activeSession.wordPassed, '全部写对后没有显示本句通过');
+      assert(document.body.textContent.includes('本句通过'), '页面没有显示本句通过');
+      const passedSession = activeSession;
+      await new Promise(resolve => setTimeout(resolve, 1050));
+      assert(activeSession === passedSession && passedSession.index === 1, '本句通过后没有自动进入下一句');
+      activeSession = null;
+      state.wordErrors = {};
+      return '空格跳格 · 超长标红 · 绿格锁定 · 红格覆盖 · 自动通过';
+    });
+
+    await record('错题和错词内容可以手动编辑', async () => {
+      state.wordErrors.editword = {
+        id: 'editword', source: 'word', word: 'editword', en: 'editword',
+        zh: '', context: 'Old context', misses: 1, correctStreak: 0,
+        inNotebook: false, status: 'wrong', firstSeen: new Date().toISOString(), lastSeen: new Date().toISOString()
+      };
+      openEditError('word', 'editword');
+      $('#editErrorWord').value = 'corrected';
+      $('#editErrorContext').value = 'A new sentence.';
+      $('#editErrorZh').value = '一个新的句子。';
+      saveEditedError('word', 'editword');
+      assert(state.wordErrors.corrected.word === 'corrected', '错词内容没有修改');
+      assert(state.wordErrors.corrected.context === 'A new sentence.', '错词原句没有修改');
+      delete state.wordErrors.editword;
+      delete state.wordErrors.corrected;
+      return '单词、原句和中文提示均可编辑';
     });
 
     await record('周报和错题包同时包含句子训练', async () => {
       const report = generateWeeklyReport(7);
       const pack = generateErrorPack();
-      assert(report.includes('## 每日五句'), '周报缺少每日五句');
+      assert(report.includes('## 每日句子（看英文想中文）'), '周报缺少每日句子');
       assert(report.includes('## 当前错题与句子问题'), '周报缺少句子错题');
-      assert(pack.includes('## 中译英句子问题'), '错题包缺少句子问题');
+      assert(pack.includes('## 看英文想中文的问题'), '错题包缺少句子问题');
       return `周报 ${report.length} 字 · 错题包 ${pack.length} 字`;
     });
 
@@ -2573,7 +3301,8 @@
       assert(migrated.errors['legacy-item'].misses === 2, '旧听力错题丢失');
       assert(migrated.sessions[0].id === 'legacy-session', '旧练习记录丢失');
       assert(migrated.unitProgress['L1-U1'].passed, '旧单元进度丢失');
-      assert(migrated.sentenceDays && migrated.sentenceErrors, '新字段未补齐');
+      assert(migrated.sentenceDays && migrated.sentenceErrors && migrated.wordErrors, '新字段未补齐');
+      assert(migrated.settings.defaultRate === 0.9, '默认语速没有更新为 0.9');
       return '任务 / 错题 / 练习 / 单元进度全部保留';
     });
 
@@ -2620,13 +3349,14 @@
     $$('.nav-button').forEach(button => button.addEventListener('click', () => setView(button.dataset.view)));
     $('#viewRoot').addEventListener('submit', event => {
       if (event.target.matches('[data-form="dictation"]')) submitDictation(event);
-      if (event.target.matches('[data-form="sentence"]')) submitSentence(event);
+      if (event.target.matches('[data-form="sentence-score"]')) submitSentenceScore(event);
     });
     $('#viewRoot').addEventListener('input', event => {
       const target = event.target;
       if (target.matches('[data-minutes-input]')) updateTaskMinutes(target.dataset.date, target.dataset.task, target.value);
       if (target.id === 'dictationInput' && activeSession) activeSession.dictationInput = target.value;
-      if (target.matches('[data-sentence-input]')) updateSentenceDraft(target.value);
+      if (target.matches('[data-meaning-input]')) updateSentenceDraft(target.value);
+      if (target.matches('[data-word-input]')) updateWordInput(target);
     });
     document.addEventListener('change', event => {
       const target = event.target;
@@ -2648,6 +3378,10 @@
     });
     document.addEventListener('keydown', event => {
       if (event.key === 'Escape') closeModal();
+      handleWordKeydown(event);
+    });
+    document.addEventListener('focusin', event => {
+      if (event.target.matches('[data-word-input]') && !event.target.readOnly) setTimeout(() => event.target.select(), 0);
     });
     window.addEventListener('online', updateNetworkPill);
     window.addEventListener('offline', updateNetworkPill);
@@ -2707,6 +3441,15 @@
         '<button class="btn" type="button" data-action="close-modal">关闭</button>');
     } else if (params.get('demo') && getUnit(params.get('demo'))) {
       startSession(params.get('demo'), 'unit');
+      if ((params.get('dictation') === '1' || params.get('dictation') === 'checked') && activeSession) {
+        activeSession.phase = 'dictation';
+        if (params.get('dictation') === 'checked') {
+          const tokens = wordTokens(currentSessionItem());
+          activeSession.wordInputs = tokens.map((token, index) => index === 0 ? 'wrong' : token.target);
+          activeSession.wordResults = tokens.map((result, index) => index === 0 ? 'wrong' : 'correct');
+        }
+        render();
+      }
     } else if (params.get('nointro') === '1') {
       closeModal();
     }
