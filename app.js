@@ -1,7 +1,7 @@
 (function () {
   'use strict';
 
-  const APP_VERSION = '3.1.0';
+  const APP_VERSION = '3.1.3';
   const SCHEMA_VERSION = 1;
   const DB_NAME = 'englishStudioDB';
   const DB_VERSION = 1;
@@ -36,6 +36,9 @@
   let playerState = { source: 'all', items: [], index: 0, playing: false, loop: false, hideZh: false, hideEn: false, rate: 0.9, pass: 0, runToken: 0 };
   let recognition = null;
   let speechAttempt = { active: false, startedAt: 0, transcript: '', interim: '' };
+  let mediaRecorder = null;
+  let mediaStream = null;
+  let mediaChunks = [];
   let reviewFlipped = false;
   let activeReviewKey = '';
   let reviewSessionKeys = [];
@@ -46,6 +49,7 @@
   let studyPlayBlocked = false;
   let studyAutoTimer = null;
   let studyMoreOpen = false;
+  let studyLookupMode = false;
 
   const FALLBACK_KEY = 'englishStudioFallbackState';
   const CHECKPOINT_KEY = 'englishStudioResumeCheckpointV1';
@@ -327,11 +331,11 @@
       .find(item => normalizeWord(item.en) === target) || null;
   }
 
-  function sentenceTextHTML(text) {
+  function sentenceTextHTML(text, action = 'lookup-word') {
     const raw = String(text || '');
     return raw.split(/([A-Za-z]+(?:['’-][A-Za-z]+)*)/g).map(part => {
       if (!/^[A-Za-z]/.test(part)) return escapeHTML(part);
-      return `<button class="word-token" type="button" data-action="lookup-word" data-word="${escapeHTML(part.replace(/[’]/g, "'"))}">${escapeHTML(part)}</button>`;
+      return `<button class="word-token" type="button" data-action="${action}" data-word="${escapeHTML(part.replace(/[’]/g, "'"))}">${escapeHTML(part)}</button>`;
     }).join('');
   }
 
@@ -435,10 +439,23 @@
         await playAudioFiles([path], Number(state.settings.defaultRate) || 0.9);
         return;
       }
-      if (!remoteUrl) throw new Error('这个单词的读音暂时没有准备好。');
-      const audio = new Audio(remoteUrl);
-      audio.playbackRate = 0.9;
-      await audio.play();
+      if (!remoteUrl) {
+        const dictionary = await enrichDictionary(word);
+        remoteUrl = dictionary && dictionary.audio ? dictionary.audio : '';
+      }
+      if (remoteUrl) {
+        const audio = new Audio(remoteUrl.startsWith('//') ? 'https:' + remoteUrl : remoteUrl);
+        audio.playbackRate = 0.9;
+        await audio.play();
+        return;
+      }
+      const occurrence = wordOccurrences(word).find(item => item.source === 'course' && item.audioId);
+      if (occurrence) {
+        await playAudioFiles([audioPathFor(occurrence.audioId)], Number(state.settings.defaultRate) || 0.9);
+        showToast('这个单词没有单独读音，已经播放它所在的整句。', 'success');
+        return;
+      }
+      throw new Error('这个单词的读音暂时没有准备好。');
     } catch (error) {
       showToast(error.message || '读音暂时无法播放。', 'error');
     }
@@ -1379,6 +1396,7 @@
 
   function setView(view) {
     cancelSpeech();
+    if (activeView === 'study' && view !== 'study') cancelSpeechAttempt();
     if (view === 'sentences') prepareSentenceView();
     else activeSentenceReviewId = '';
     if (view === 'review') prepareReviewView();
@@ -2533,9 +2551,9 @@
         <div class="audio-controls">${[0.65, 0.8, 0.9, 1].map(rate => `<button class="rate-button ${Math.abs(Number(state.preferences.speechRate) - rate) < 0.01 ? 'active' : ''}" type="button" data-action="set-speech-rate" data-rate="${rate}">${rate}×</button>`).join('')}</div>
         <div class="button-row" style="justify-content:center">
           <button class="btn btn-secondary" type="button" data-action="study-play-full">播放原句</button>
-          <button class="btn" type="button" data-action="speech-toggle">${speechAttempt.active ? '停止录音并评分' : '开始录音'}</button>
+          <button class="btn" type="button" data-action="speech-toggle" ${speechAttempt.stopping ? 'disabled' : ''}>${speechAttempt.active ? (speechAttempt.stopping ? '正在结束并评分…' : '停止录音并评分') : '开始录音'}</button>
         </div>
-        <div id="speechLive" class="speech-live">${escapeHTML(speechAttempt.active ? (speechAttempt.interim || speechAttempt.transcript || '正在听你朗读…') : '')}</div>
+        <div id="speechLive" class="speech-live">${escapeHTML(speechAttempt.active ? (speechAttempt.stopping ? '正在结束录音并计算结果…' : (speechAttempt.noRecognition ? '正在录音；这台设备暂时只保存回放，不自动评分。' : (speechAttempt.interim || speechAttempt.transcript || '正在听你朗读…'))) : '')}</div>
         ${renderSpeechResult()}
       </div>`;
   }
@@ -2586,9 +2604,14 @@
     const item = currentStudyItem();
     if (!item) return '';
     const attempt = state.speechAttempts.slice().reverse().find(entry => entry.itemKey === item.key);
-    if (!attempt) return '';
+    const currentAudio = speechAttempt.itemKey === item.key && speechAttempt.audioUrl ? speechAttempt.audioUrl : '';
+    const audioHTML = currentAudio ? `<div class="speech-playback"><audio controls src="${escapeHTML(currentAudio)}"></audio><small>我的录音${speechAttempt.audioBlobSize ? ` · ${Math.round(speechAttempt.audioBlobSize / 1024)} KB` : ''}</small></div>` : '';
+    if (!attempt) {
+      return audioHTML ? `<div class="speech-result">${audioHTML}<p>这次录音已保存，可以回放；浏览器没有返回可评分的文字。</p></div>` : '';
+    }
     return `
       <div class="speech-result">
+        ${audioHTML}
         <div class="speech-score"><strong>${attempt.score}</strong><span>分</span></div>
         <div class="speech-words">${(attempt.wordResults || []).map(result => `<span class="${result.correct ? 'correct' : 'wrong'}">${escapeHTML(result.word)}</span>`).join(' ')}</div>
         <p><strong>我读的：</strong>${escapeHTML(attempt.transcript || '没有识别出完整内容')}</p>
@@ -2601,31 +2624,153 @@
     return Boolean(window.SpeechRecognition || window.webkitSpeechRecognition);
   }
 
-  function stopSpeechAttempt() {
-    if (recognition && speechAttempt.active) {
-      try { recognition.stop(); } catch (_) {}
-    }
+  function clearSpeechTimers(attempt) {
+    if (!attempt) return;
+    clearTimeout(attempt.autoStopTimer);
+    clearTimeout(attempt.stopTimer);
+    clearTimeout(attempt.hardTimer);
+    clearTimeout(attempt.mediaFallbackTimer);
   }
 
-  function startSpeechAttempt() {
-    const item = currentStudyItem();
-    if (!item) return;
-    if (speechAttempt.active) {
-      stopSpeechAttempt();
+  function releaseMediaCapture() {
+    try {
+      if (mediaStream) mediaStream.getTracks().forEach(track => track.stop());
+    } catch (_) {}
+    mediaStream = null;
+    mediaRecorder = null;
+    mediaChunks = [];
+  }
+
+  function completeSpeechAttempt(attempt, reason = '') {
+    if (!attempt || attempt.finished) return;
+    clearSpeechTimers(attempt);
+    attempt.finished = true;
+    attempt.active = false;
+    attempt.stopping = false;
+    recognition = null;
+    releaseMediaCapture();
+    if (attempt.cancelled) {
+      render();
       return;
     }
-    const SpeechRecognitionClass = window.SpeechRecognition || window.webkitSpeechRecognition;
-    if (!SpeechRecognitionClass) {
-      showToast('这台设备的浏览器暂时不能自动评分；听原句和跟读练习仍可继续。', 'error');
+    const transcript = String(attempt.transcript || '').trim();
+    const duration = Math.max(0, Date.now() - attempt.startedAt);
+    if (transcript) {
+      const result = scoreSpeechAttempt(attempt.item, transcript, duration);
+      state.speechAttempts.push({
+        id: randomId('speech'), itemKey: attempt.item.key, transcript, duration,
+        score: result.score, wordsPerMinute: result.wordsPerMinute,
+        wordResults: result.comparison.wordResults, feedback: result.feedback,
+        at: new Date().toISOString()
+      });
+      state.speechAttempts = state.speechAttempts.slice(-150);
+      const review = ensureReviewCard(attempt.item, 'speaking', attempt.item.source);
+      review.wrongCount = (review.wrongCount || 0) + (result.score < 80 ? 1 : 0);
+      review.correctCount = (review.correctCount || 0) + (result.score >= 80 ? 1 : 0);
+      queueSave();
+    } else if (attempt.audioBlobSize > 0) {
+      showToast('录音已经保存，可以回放；这次没有获得自动评分。', 'success');
+    } else if (reason === 'not-allowed' || reason === 'service-not-allowed' || reason === 'audio-capture') {
+      showToast('没有拿到麦克风权限，请允许麦克风后再试。', 'error');
+    } else if (reason === 'network') {
+      showToast('这次识别需要联网，当前没有成功连接。', 'error');
+    } else {
+      showToast('没有识别到朗读内容，可以重新录一次。', 'error');
+    }
+    render();
+  }
+
+  function finishSpeechAttempt(reason = '') {
+    const attempt = speechAttempt;
+    if (!attempt || attempt.finished) return;
+    if (attempt.recorderStarted && !attempt.mediaReady) {
+      attempt.pendingFinishReason = attempt.pendingFinishReason || reason;
+      attempt.stopping = true;
+      render();
+      try {
+        if (mediaRecorder && mediaRecorder.state !== 'inactive') mediaRecorder.stop();
+      } catch (_) {}
+      if (!attempt.mediaFallbackTimer) {
+        attempt.mediaFallbackTimer = setTimeout(() => {
+          attempt.mediaReady = true;
+          completeSpeechAttempt(attempt, attempt.pendingFinishReason || reason);
+        }, 900);
+      }
       return;
     }
+    completeSpeechAttempt(attempt, reason);
+  }
+
+  function stopSpeechAttempt() {
+    if (!speechAttempt.active || speechAttempt.stopping) return;
+    speechAttempt.stopping = true;
+    render();
+    try {
+      if (recognition) recognition.stop();
+    } catch (_) {}
+    finishSpeechAttempt('stopped');
+  }
+
+  function cancelSpeechAttempt() {
+    if (!speechAttempt.active && !speechAttempt.stopping) return;
+    const attempt = speechAttempt;
+    attempt.cancelled = true;
+    clearSpeechTimers(attempt);
+    try {
+      if (recognition) recognition.abort();
+    } catch (_) {}
+    try {
+      if (mediaRecorder && mediaRecorder.state !== 'inactive') mediaRecorder.stop();
+    } catch (_) {}
+    recognition = null;
+    releaseMediaCapture();
+    speechAttempt = { active: false, stopping: false, finished: true, cancelled: true, startedAt: 0, transcript: '', interim: '' };
+  }
+
+  async function beginMediaRecording(attempt) {
+    if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia || !window.MediaRecorder) {
+      throw new Error('media-unsupported');
+    }
+    mediaStream = await navigator.mediaDevices.getUserMedia({
+      audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true }
+    });
+    const candidates = ['audio/webm;codecs=opus', 'audio/webm', 'audio/mp4'];
+    const mimeType = candidates.find(type => !MediaRecorder.isTypeSupported || MediaRecorder.isTypeSupported(type)) || '';
+    mediaChunks = [];
+    mediaRecorder = mimeType ? new MediaRecorder(mediaStream, { mimeType }) : new MediaRecorder(mediaStream);
+    attempt.recorderStarted = true;
+    attempt.mediaReady = false;
+    attempt.mediaMime = mediaRecorder.mimeType || mimeType;
+    mediaRecorder.ondataavailable = event => {
+      if (event.data && event.data.size) mediaChunks.push(event.data);
+    };
+    mediaRecorder.onerror = () => {
+      attempt.lastError = 'recorder-error';
+      attempt.mediaReady = true;
+      finishSpeechAttempt(attempt.lastError);
+    };
+    mediaRecorder.onstop = () => {
+      const blob = new Blob(mediaChunks, { type: attempt.mediaMime || 'audio/webm' });
+      attempt.audioBlobSize = blob.size;
+      attempt.audioUrl = blob.size ? URL.createObjectURL(blob) : '';
+      attempt.mediaReady = true;
+      releaseMediaCapture();
+      if (attempt.pendingFinishReason || attempt.noRecognition) {
+        completeSpeechAttempt(attempt, attempt.pendingFinishReason || 'recorded');
+      }
+    };
+    mediaRecorder.start(200);
+  }
+
+  function attachRecognition(attempt, SpeechRecognitionClass) {
     recognition = new SpeechRecognitionClass();
     recognition.lang = 'en-US';
     recognition.continuous = true;
     recognition.interimResults = true;
     recognition.maxAlternatives = 1;
-    speechAttempt = { active: true, startedAt: Date.now(), transcript: '', interim: '' };
+    attempt.recognitionStarted = true;
     recognition.onresult = event => {
+      if (speechAttempt !== attempt || attempt.finished) return;
       let finalText = '';
       let interim = '';
       for (let index = event.resultIndex; index < event.results.length; index += 1) {
@@ -2633,53 +2778,72 @@
         if (event.results[index].isFinal) finalText += ' ' + text;
         else interim += ' ' + text;
       }
-      speechAttempt.transcript = (speechAttempt.transcript + ' ' + finalText).trim();
-      speechAttempt.interim = interim.trim();
+      attempt.transcript = (attempt.transcript + ' ' + finalText).trim();
+      attempt.interim = interim.trim();
       const live = $('#speechLive');
-      if (live) live.textContent = speechAttempt.interim || speechAttempt.transcript || '正在听你朗读…';
+      if (live) live.textContent = attempt.interim || attempt.transcript || '正在听你朗读…';
     };
     recognition.onerror = event => {
-      if (event.error !== 'aborted' && event.error !== 'no-speech') {
-        showToast('这次没有识别成功，请确认联网和麦克风权限后再试。', 'error');
+      if (speechAttempt !== attempt || attempt.finished) return;
+      attempt.lastError = event.error || 'unknown';
+      if (!attempt.stopping) {
+        attempt.stopping = true;
+        render();
       }
+      attempt.stopTimer = setTimeout(() => finishSpeechAttempt(attempt.lastError), 100);
     };
     recognition.onend = () => {
-      const transcript = speechAttempt.transcript.trim();
-      const duration = Date.now() - speechAttempt.startedAt;
-      speechAttempt.active = false;
-      if (transcript) {
-        const result = scoreSpeechAttempt(item, transcript, duration);
-        state.speechAttempts.push({
-          id: randomId('speech'), itemKey: item.key, transcript, duration,
-          score: result.score, wordsPerMinute: result.wordsPerMinute,
-          wordResults: result.comparison.wordResults, feedback: result.feedback,
-          at: new Date().toISOString()
-        });
-        state.speechAttempts = state.speechAttempts.slice(-150);
-        const review = ensureReviewCard(item, 'speaking', item.source);
-        review.wrongCount = (review.wrongCount || 0) + (result.score < 80 ? 1 : 0);
-        review.correctCount = (review.correctCount || 0) + (result.score >= 80 ? 1 : 0);
-        queueSave();
-      } else {
-        showToast('没有识别到朗读内容。请靠近麦克风，读清楚完整句子。', 'error');
-      }
-      recognition = null;
-      render();
+      if (speechAttempt === attempt) finishSpeechAttempt(attempt.lastError || 'stopped');
     };
-    try {
-      recognition.start();
-      render();
-      const maxDuration = Math.max(6000, speechTokens(item.en).length * 1200);
-      setTimeout(() => {
-        if (speechAttempt.active && recognition) {
-          try { recognition.stop(); } catch (_) {}
-        }
-      }, maxDuration);
-    } catch (_) {
-      speechAttempt.active = false;
-      showToast('麦克风暂时无法开始，请检查浏览器权限。', 'error');
-      render();
+    recognition.start();
+  }
+
+  async function startSpeechAttempt() {
+    const item = currentStudyItem();
+    if (!item) return;
+    if (speechAttempt.active) {
+      stopSpeechAttempt();
+      return;
     }
+    if (speechAttempt.audioUrl) {
+      try { URL.revokeObjectURL(speechAttempt.audioUrl); } catch (_) {}
+    }
+    const SpeechRecognitionClass = window.SpeechRecognition || window.webkitSpeechRecognition;
+    const attempt = {
+      active: true, stopping: false, finished: false, cancelled: false,
+      startedAt: Date.now(), transcript: '', interim: '', item, itemKey: item.key,
+      runId: randomId('speech-run'), recorderStarted: false, mediaReady: false,
+      recognitionStarted: false, noRecognition: false, audioUrl: '', audioBlobSize: 0
+    };
+    speechAttempt = attempt;
+    render();
+    try {
+      await beginMediaRecording(attempt);
+    } catch (error) {
+      attempt.mediaError = error && error.message ? error.message : 'media-error';
+    }
+    if (SpeechRecognitionClass) {
+      try {
+        attachRecognition(attempt, SpeechRecognitionClass);
+      } catch (_) {
+        attempt.noRecognition = true;
+      }
+    } else {
+      attempt.noRecognition = true;
+    }
+    if (!attempt.recorderStarted && !attempt.recognitionStarted) {
+      clearSpeechTimers(attempt);
+      releaseMediaCapture();
+      speechAttempt = { active: false, stopping: false, finished: true, cancelled: true, startedAt: 0, transcript: '', interim: '' };
+      recognition = null;
+      showToast('麦克风暂时无法开始，请允许麦克风权限后再试。', 'error');
+      render();
+      return;
+    }
+    render();
+    const maxDuration = Math.max(7000, speechTokens(item.en).length * 1300);
+    attempt.autoStopTimer = setTimeout(() => stopSpeechAttempt(), maxDuration);
+    attempt.hardTimer = setTimeout(() => finishSpeechAttempt('timeout'), maxDuration + 3500);
   }
 
   function renderStudy() {
@@ -2701,13 +2865,19 @@
     return `
       <div class="view study-focus-view">
         <div class="study-focus-top">
-          <button class="text-action" type="button" data-action="study-prev">上一句</button>
+          <div class="button-row">
+            <button class="text-action" type="button" data-action="go-home">返回首页</button>
+            <button class="text-action" type="button" data-action="study-prev">上一句</button>
+          </div>
           <span>${studyProgressLabel(queue, item)}</span>
-          <button class="text-action ${annotation.favorite ? 'active' : ''}" type="button" data-action="study-favorite">${annotation.favorite ? '已收藏' : '收藏'}</button>
+          <div class="button-row">
+            <button class="text-action ${studyLookupMode ? 'active' : ''}" type="button" data-action="toggle-study-lookup">${studyLookupMode ? '查词中' : '查词'}</button>
+            <button class="text-action ${annotation.favorite ? 'active' : ''}" type="button" data-action="study-favorite">${annotation.favorite ? '已收藏' : '收藏'}</button>
+          </div>
         </div>
         <section class="card study-card study-focus-card ${state.studyResume.revealed ? 'revealed' : ''}">
           <div class="study-main-sentence" role="button" tabindex="0" data-action="study-play-sentence" title="点句子播放整句；点带下划线的单词查看释义">
-            ${sentenceTextHTML(item.en)}
+            ${sentenceTextHTML(item.en, studyLookupMode ? 'lookup-word' : 'study-play-sentence')}
             <span class="sentence-play-hint">${studyPlayBlocked ? '▶ 点一下播放整句' : '▶ 点句子重新播放'}</span>
           </div>
           ${state.studyResume.revealed ? `
@@ -3006,8 +3176,9 @@
       draft: '', revealed: false, hideZh: false, hideEn: false, wordInputs: [], meaningScore: null, requeueKeys
     };
     activeReviewKey = '';
-    speechAttempt.active = false;
+    cancelSpeechAttempt();
     studyMoreOpen = false;
+    studyLookupMode = false;
     cancelSpeech();
     queueSave();
     render();
@@ -3932,6 +4103,7 @@
     }
     if (action === 'toggle-task') { toggleTask(target.dataset.date, target.dataset.task); return; }
     if (action === 'home-continue') { setView('study'); return; }
+    if (action === 'go-home') { cancelSpeech(); setView('today'); return; }
     if (action === 'open-task') { closeModal(); setView(target.dataset.target || 'today'); return; }
     if (action === 'lookup-word') { await openWordCard(target.dataset.word || ''); return; }
     if (action === 'play-word-audio') { await playWordAudio(target.dataset.word || '', target.dataset.url || ''); return; }
@@ -4025,6 +4197,7 @@
       return;
     }
     if (action === 'toggle-study-more') { studyMoreOpen = !studyMoreOpen; render(); return; }
+    if (action === 'toggle-study-lookup') { studyLookupMode = !studyLookupMode; render(); return; }
     if (action === 'rate-study-card') { rateStudyCard(target.dataset.rating || 'unknown'); return; }
     if (action === 'study-reveal') {
       saveStudyResume({ revealed: !state.studyResume.revealed });
@@ -4706,7 +4879,14 @@
       state.studyResume.revealed = false;
       const html = renderStudy();
       assert(html.includes('看中文') && html.includes('study-play-sentence'), '核心卡片没有自动播放或看中文入口');
+      assert(html.includes('data-action="go-home"'), '学习卡没有返回首页按钮');
+      assert(html.includes('data-action="toggle-study-lookup"'), '学习卡没有查词开关');
+      assert(!html.includes('data-action="lookup-word"'), '默认点词错误地拦截了整句播放');
       assert(!html.includes('id="studyNote"') && !html.includes('data-word-input'), '默认卡片加载了多余练习');
+      studyLookupMode = true;
+      const lookupHtml = renderStudy();
+      assert(lookupHtml.includes('data-action="lookup-word"'), '打开查词模式后单词仍不能查详情');
+      studyLookupMode = false;
       studyMoreOpen = true;
       const drawer = renderStudy();
       assert(!drawer.includes('data-task="translation"'), '关闭的翻译任务仍然出现');
@@ -4804,6 +4984,80 @@
       assert(partial.score < exact.score, '漏词时分数没有下降');
       assert(partial.feedback.some(note => note.includes('没有识别到')), '没有指出漏词');
       return `完整 ${exact.score} 分 · 漏词 ${partial.score} 分`;
+    });
+
+    await record('录音停止事件不回调时仍会自动结束评分', async () => {
+      activeView = 'review';
+      const item = courseSentenceItems()[0];
+      state.speechAttempts = [];
+      const attempt = {
+        active: true, stopping: false, finished: false, cancelled: false,
+        startedAt: Date.now(), transcript: item.en, interim: '', item, itemKey: item.key, runId: 'stop-test',
+        recorderStarted: true, mediaReady: false, recognitionStarted: true
+      };
+      speechAttempt = attempt;
+      mediaRecorder = { state: 'recording', stop() {} };
+      recognition = { stop() {}, abort() {} };
+      stopSpeechAttempt();
+      assert(speechAttempt.stopping, '点击停止后没有进入收尾状态');
+      await new Promise(resolve => setTimeout(resolve, 1400));
+      assert(!speechAttempt.active && speechAttempt.finished, '浏览器未回调结束时页面仍卡在录音状态');
+      assert(state.speechAttempts.length === 1, '自动收尾后没有保存评分');
+      return `自动收尾并保存 ${state.speechAttempts[0].score} 分`;
+    });
+
+    await record('浏览器真实生成录音 Blob 和回放地址', async () => {
+      activeView = 'review';
+      const item = courseSentenceItems()[0];
+      const originalMediaRecorder = window.MediaRecorder;
+      const originalMediaDevices = Object.getOwnPropertyDescriptor(navigator, 'mediaDevices');
+      let trackStopped = false;
+      class ProbeMediaRecorder {
+        static isTypeSupported() { return true; }
+        constructor(stream, options) {
+          this.stream = stream;
+          this.mimeType = options && options.mimeType || 'audio/webm';
+          this.state = 'inactive';
+        }
+        start() {
+          this.state = 'recording';
+          setTimeout(() => {
+            if (this.ondataavailable) this.ondataavailable({ data: new Blob([new Uint8Array(4096)], { type: this.mimeType }) });
+          }, 40);
+        }
+        stop() {
+          if (this.state === 'inactive') return;
+          this.state = 'inactive';
+          setTimeout(() => { if (this.onstop) this.onstop(); }, 40);
+        }
+      }
+      window.MediaRecorder = ProbeMediaRecorder;
+      Object.defineProperty(navigator, 'mediaDevices', {
+        configurable: true,
+        value: { getUserMedia: async () => ({ getTracks: () => [{ stop() { trackStopped = true; } }] }) }
+      });
+      const attempt = {
+        active: true, stopping: false, finished: false, cancelled: false,
+        startedAt: Date.now(), transcript: '', interim: '', item, itemKey: item.key,
+        recorderStarted: false, mediaReady: false, recognitionStarted: false,
+        noRecognition: true, audioUrl: '', audioBlobSize: 0
+      };
+      speechAttempt = attempt;
+      try {
+        await beginMediaRecording(attempt);
+        await new Promise(resolve => setTimeout(resolve, 70));
+        stopSpeechAttempt();
+        await new Promise(resolve => setTimeout(resolve, 120));
+        assert(attempt.audioBlobSize === 4096, `录音字节数异常：${attempt.audioBlobSize}`);
+        assert(String(attempt.audioUrl).startsWith('blob:'), '没有生成可回放的地址');
+        assert(attempt.finished && !speechAttempt.active, '录音结束后状态没有复位');
+        assert(trackStopped, '录音结束后麦克风轨道没有关闭');
+        return `录到 ${attempt.audioBlobSize} 字节，回放地址 ${attempt.audioUrl.slice(0, 18)}…`;
+      } finally {
+        window.MediaRecorder = originalMediaRecorder;
+        if (originalMediaDevices) Object.defineProperty(navigator, 'mediaDevices', originalMediaDevices);
+        try { if (attempt.audioUrl) URL.revokeObjectURL(attempt.audioUrl); } catch (_) {}
+      }
     });
 
     await record('短语可批量导入、去重并进入独立播放队列', async () => {
@@ -4968,7 +5222,10 @@
       $('#installButton').classList.remove('show');
     });
     document.addEventListener('visibilitychange', () => {
-      if (document.visibilityState === 'hidden') forceSaveProgress();
+      if (document.visibilityState === 'hidden') {
+        if (speechAttempt.active) stopSpeechAttempt();
+        forceSaveProgress();
+      }
     });
     window.addEventListener('pagehide', forceSaveProgress);
     window.addEventListener('beforeunload', () => {
@@ -5022,6 +5279,38 @@
           activeSession.wordResults = tokens.map((result, index) => index === 0 ? 'wrong' : 'correct');
         }
         render();
+      }
+    } else if (params.get('speechtest') === '1' || params.get('speechtest') === 'media') {
+      state.preferences.tasks.speaking = true;
+      studyTask = 'speaking';
+      studyMoreOpen = true;
+      activeView = 'study';
+      render();
+      if (params.get('speechtest') === 'media') {
+        const hold = document.createElement('img');
+        hold.src = '/delay.png';
+        hold.style.display = 'none';
+        document.body.appendChild(hold);
+        setTimeout(async () => {
+          const item = currentStudyItem();
+          const attempt = {
+            active: true, stopping: false, finished: false, cancelled: false,
+            startedAt: Date.now(), transcript: '', interim: '', item, itemKey: item.key,
+            recorderStarted: false, mediaReady: false, recognitionStarted: false,
+            noRecognition: true, audioUrl: '', audioBlobSize: 0
+          };
+          speechAttempt = attempt;
+          try {
+            await beginMediaRecording(attempt);
+            render();
+            setTimeout(() => stopSpeechAttempt(), 1200);
+          } catch (_) {
+            speechAttempt = { active: false, stopping: false, finished: true, cancelled: true, startedAt: 0, transcript: '', interim: '', itemKey: item.key, audioUrl: '', audioBlobSize: 0 };
+            render();
+          }
+        }, 250);
+      } else {
+        setTimeout(() => startSpeechAttempt(), 250);
       }
     } else if (params.get('nointro') === '1') {
       closeModal();
