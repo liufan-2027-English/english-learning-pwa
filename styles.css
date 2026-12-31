@@ -1065,6 +1065,32 @@ main {
   line-height: 1.6;
 }
 
+.english-prompt {
+  font-family: Georgia, "Times New Roman", serif;
+  color: var(--primary-deep);
+}
+
+.sentence-think-note {
+  max-width: 560px;
+  margin: 0 auto 18px;
+  color: var(--muted);
+  text-align: center;
+}
+
+.sentence-level-note {
+  margin-bottom: 14px;
+}
+
+.meaning-input {
+  min-height: 96px;
+  font-family: inherit;
+  font-size: 16px;
+}
+
+.two-choices {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+}
+
 .sentence-retry-note {
   margin-bottom: 15px;
 }
@@ -1134,6 +1160,129 @@ main {
   color: var(--muted);
 }
 
+.dictation-head {
+  padding-top: 0;
+}
+
+.word-dictation-form {
+  display: grid;
+  gap: 14px;
+}
+
+.word-grid {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 12px 10px;
+  justify-content: center;
+}
+
+.word-slot {
+  position: relative;
+  flex: 0 1 96px;
+  min-width: 78px;
+}
+
+.word-input {
+  width: 100%;
+  min-height: 48px;
+  padding: 9px 10px;
+  border: 2px solid #c9d4cf;
+  border-radius: 12px;
+  color: var(--ink);
+  background: #fffdf8;
+  caret-color: var(--ink);
+  text-align: center;
+  font-family: Georgia, "Times New Roman", serif;
+  font-size: 16px;
+  transition: border-color 0.15s ease, background 0.15s ease;
+}
+
+.word-input.correct {
+  border-color: #73af8d;
+  color: #174f39;
+  background: #e7f4ec;
+}
+
+.word-input.wrong {
+  border-color: #cf6666;
+  color: #8a3030;
+  background: #fae8e6;
+}
+
+.word-input.over-limit {
+  color: transparent;
+  border-color: #cf6666;
+  background: #fae8e6;
+}
+
+.word-input.locked {
+  cursor: default;
+}
+
+.word-input.correct + .word-mirror {
+  display: none;
+}
+
+.word-mirror {
+  position: absolute;
+  top: 11px;
+  right: 10px;
+  left: 10px;
+  display: none;
+  overflow: hidden;
+  pointer-events: none;
+  white-space: pre;
+  text-align: center;
+  font-family: Georgia, "Times New Roman", serif;
+  font-size: 16px;
+  line-height: 1.45;
+}
+
+.word-input.over-limit + .word-mirror {
+  display: block;
+}
+
+.word-overflow {
+  color: #bc3f3f;
+}
+
+.word-correction {
+  display: block;
+  min-height: 18px;
+  margin-top: 4px;
+  color: #78817d;
+  text-align: center;
+  font-size: 11px;
+}
+
+.wrong-word-panel {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  padding: 10px 12px;
+  border-radius: 12px;
+  color: #803535;
+  background: var(--danger-soft);
+  gap: 8px;
+  font-size: 13px;
+}
+
+.wrong-word-panel span {
+  font-family: Georgia, "Times New Roman", serif;
+  font-weight: 700;
+}
+
+.word-passed {
+  padding: 14px;
+  border-radius: 12px;
+  color: #1d6045;
+  background: #e5f5ed;
+  text-align: center;
+  font-size: 18px;
+  font-weight: 800;
+}
+
 .score-circle {
   display: grid;
   place-items: center;
@@ -1160,6 +1309,7 @@ main {
 
 .segmented {
   display: inline-flex;
+  flex-wrap: wrap;
   padding: 4px;
   border-radius: 12px;
   background: #e5eeeb;
