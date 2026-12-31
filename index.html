@@ -3,9 +3,9 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-  <meta name="theme-color" content="#176b5b">
+  <meta name="theme-color" content="#173f37">
   <meta name="color-scheme" content="light">
-  <meta name="description" content="固定分级听力、每日任务、错题间隔复习与 AI 周报导出的离线英语学习台">
+  <meta name="description" content="按固定难度练习听力，安排每日任务、复习错题，并保存和导出学习记录。">
   <title>英语学习台</title>
   <link rel="manifest" href="manifest.webmanifest">
   <link rel="icon" type="image/png" sizes="192x192" href="icons/icon-192.png">
@@ -22,7 +22,7 @@
       </div>
     </div>
     <div class="header-actions">
-      <span id="networkPill" class="network-pill">本地保存</span>
+      <span id="networkPill" class="network-pill">自动保存</span>
       <button id="installButton" class="install-button" type="button">安装应用</button>
     </div>
   </header>
@@ -30,19 +30,22 @@
   <div class="app-layout">
     <nav class="side-nav" aria-label="主导航">
       <button class="nav-button active" type="button" data-view="today">
-        <span class="nav-icon" aria-hidden="true">◎</span><span>今日学习</span>
+        <span class="nav-icon" aria-hidden="true">◎</span><span>今日</span>
       </button>
       <button class="nav-button" type="button" data-view="listening">
-        <span class="nav-icon" aria-hidden="true">♪</span><span>听力实验室</span>
+        <span class="nav-icon" aria-hidden="true">♪</span><span>听力</span>
+      </button>
+      <button class="nav-button" type="button" data-view="sentences">
+        <span class="nav-icon" aria-hidden="true">Aa</span><span>五句</span>
       </button>
       <button class="nav-button" type="button" data-view="errors">
-        <span class="nav-icon" aria-hidden="true">✎</span><span>错题与词块</span>
+        <span class="nav-icon" aria-hidden="true">↻</span><span>错题</span>
       </button>
       <button class="nav-button" type="button" data-view="records">
-        <span class="nav-icon" aria-hidden="true">▤</span><span>记录与复盘</span>
+        <span class="nav-icon" aria-hidden="true">▤</span><span>记录</span>
       </button>
       <button class="nav-button" type="button" data-view="settings">
-        <span class="nav-icon" aria-hidden="true">⚙</span><span>设置与数据</span>
+        <span class="nav-icon" aria-hidden="true">⚙</span><span>设置</span>
       </button>
     </nav>
 
@@ -53,7 +56,7 @@
 
   <div id="modalRoot"></div>
   <div id="toastStack" class="toast-stack" aria-live="assertive"></div>
-  <noscript>此学习台需要启用 JavaScript 才能使用听力、打卡和本地记录。</noscript>
+  <noscript>当前页面无法显示互动内容，请允许本页运行后重新打开。</noscript>
 
   <script src="audio-manifest.js"></script>
   <script src="data.js"></script>
