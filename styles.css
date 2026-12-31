@@ -2154,6 +2154,31 @@ body.focus-mode .app-layout {
   font-size: 12px;
 }
 
+.wordbook-primary {
+  align-items: flex-start;
+}
+
+.wordbook-primary strong {
+  line-height: 1.65;
+}
+
+.word-source {
+  margin: -4px 0 0;
+  color: var(--muted);
+  font-size: 12px;
+}
+
+.example-play {
+  margin-top: 7px;
+  padding: 4px 9px;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  color: var(--primary-deep);
+  background: var(--surface);
+  cursor: pointer;
+  font-size: 11px;
+}
+
 .dictionary-sense ol {
   margin: 5px 0 0;
   padding-left: 20px;
