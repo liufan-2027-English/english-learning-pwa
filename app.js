@@ -1,7 +1,7 @@
 (function () {
   'use strict';
 
-  const APP_VERSION = '3.0.0';
+  const APP_VERSION = '3.1.0';
   const SCHEMA_VERSION = 1;
   const DB_NAME = 'englishStudioDB';
   const DB_VERSION = 1;
@@ -42,8 +42,13 @@
   let moreSearch = '';
   let searchFilter = '';
   let studyLoop = false;
+  let audioUnlocked = false;
+  let studyPlayBlocked = false;
+  let studyAutoTimer = null;
+  let studyMoreOpen = false;
 
   const FALLBACK_KEY = 'englishStudioFallbackState';
+  const CHECKPOINT_KEY = 'englishStudioResumeCheckpointV1';
   const REVIEW_STEPS = [1, 3, 7, 14, 30];
   const LEVEL_ORDER = ['L1', 'L2', 'L3', 'L4'];
 
@@ -160,7 +165,7 @@
       readings: {},
       phrases: { custom: {} },
       speechAttempts: [],
-      studyResume: { itemId: '', task: 'meaning', index: 0, draft: '', revealed: false, wordInputs: [] },
+      studyResume: { itemId: '', task: 'meaning', index: 0, draft: '', revealed: false, wordInputs: [], requeueKeys: [] },
       playerSaved: { source: 'all', rate: 0.9, loop: false, hideZh: false, hideEn: false }
     };
   }
@@ -300,6 +305,7 @@
     else card.correctCount = (card.correctCount || 0) + 1;
     state.reviewHistory.push({ date: dateKey(), itemId: card.itemId, skill: card.skill, result: rating, nextDue: card.due, source: 'mastery' });
     queueSave();
+    forceSaveProgress();
     return card;
   }
 
@@ -533,10 +539,68 @@
   }
 
   function queueSave() {
+    saveCheckpoint();
     clearTimeout(saveTimer);
     saveTimer = setTimeout(() => {
       saveStateNow().catch(error => showToast(`保存失败：${error.message}`, 'error'));
-    }, 120);
+    }, 0);
+  }
+
+  function saveCheckpoint() {
+    if (!state) return;
+    try {
+      localStorage.setItem(CHECKPOINT_KEY, JSON.stringify({
+        updatedAt: new Date().toISOString(),
+        activeView,
+        studyTask,
+        studyResume: state.studyResume,
+        activeSession: activeSession ? Object.assign({}, activeSession, {
+          items: (activeSession.items || []).map(item => item.id),
+          runToken: undefined,
+          playing: undefined
+        }) : null,
+        review: { activeReviewKey, reviewFlipped, reviewSessionKeys },
+        player: {
+          source: playerState.source, index: playerState.index, pass: playerState.pass,
+          loop: playerState.loop, hideZh: playerState.hideZh, hideEn: playerState.hideEn, rate: playerState.rate
+        }
+      }));
+    } catch (_) {}
+  }
+
+  function restoreCheckpoint() {
+    try {
+      const checkpoint = JSON.parse(localStorage.getItem(CHECKPOINT_KEY) || 'null');
+      if (!checkpoint || typeof checkpoint !== 'object') return null;
+      if (checkpoint.studyResume && typeof checkpoint.studyResume === 'object') {
+        state.studyResume = Object.assign({}, state.studyResume, checkpoint.studyResume);
+      }
+      if (checkpoint.studyTask) {
+        state.studyResume.task = checkpoint.studyTask;
+        studyTask = checkpoint.studyTask;
+      }
+      if (checkpoint.review) {
+        activeReviewKey = checkpoint.review.activeReviewKey || '';
+        reviewFlipped = Boolean(checkpoint.review.reviewFlipped);
+        reviewSessionKeys = Array.isArray(checkpoint.review.reviewSessionKeys) ? checkpoint.review.reviewSessionKeys : [];
+      }
+      if (checkpoint.player) {
+        playerState = Object.assign({}, playerState, checkpoint.player, { items: [], playing: false, runToken: 0 });
+      }
+      if (checkpoint.activeSession && Array.isArray(checkpoint.activeSession.items)) {
+        const items = checkpoint.activeSession.items.map(id => getItem(id) || findUnifiedSentence(id)).filter(Boolean);
+        activeSession = items.length ? Object.assign({}, checkpoint.activeSession, { items, completed: false }) : null;
+      }
+      return checkpoint;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  function forceSaveProgress() {
+    saveCheckpoint();
+    if (state) state.updatedAt = new Date().toISOString();
+    saveStateNow({ skipSnapshot: true }).catch(() => {});
   }
 
   async function ensureDailySnapshot() {
@@ -1263,7 +1327,7 @@
       };
       audio.addEventListener('ended', () => complete(null), { once: true });
       audio.addEventListener('error', () => complete(new Error('这条声音暂时无法播放，请稍后再试。')), { once: true });
-      audio.play().catch(() => complete(new Error('这条声音暂时无法播放，请稍后再试。')));
+      audio.play().catch(error => complete(error));
     });
   }
 
@@ -1329,6 +1393,7 @@
       else button.removeAttribute('aria-current');
     });
     render();
+    if (view === 'study') scheduleStudyAutoplay();
     window.scrollTo({ top: 0, behavior: 'smooth' });
   }
 
@@ -1336,8 +1401,9 @@
     const root = $('#viewRoot');
     if (!root) return;
     applyPreferences();
+    document.body.classList.toggle('focus-mode', activeView === 'study');
     let html = '';
-    if (activeView === 'today') html = renderToday();
+    if (activeView === 'today') html = renderHome();
     else if (activeView === 'study') html = renderStudy();
     else if (activeView === 'review') html = renderReview();
     else if (activeView === 'reading') html = renderReading();
@@ -1403,6 +1469,42 @@
     const tasks = tasksForMode(mode);
     if (!tasks.length) return '';
     return `<ul class="task-list">${renderTaskItems(key, tasks)}</ul>`;
+  }
+
+  function renderHome() {
+    const today = dateKey();
+    const plan = state.sentenceDays[today];
+    const sentenceDone = plan && Array.isArray(plan.ids)
+      ? plan.ids.filter(id => plan.items && plan.items[id] && plan.items[id].selfRating).length
+      : 0;
+    const todayReviewDone = Object.values(state.reviewCards).filter(card => String(card.updatedAt || '').slice(0, 10) === today).length;
+    const todayListening = state.sessions.filter(session => session.date === today).reduce((sum, session) => sum + Number(session.total || 0), 0);
+    const doneToday = sentenceDone + todayReviewDone + todayListening;
+    const dueCount = dueReviewCards().length + getCombinedDueErrors();
+    const redoCount = Object.values(state.errors).filter(error => error.nextDue && error.nextDue <= today).length
+      + Object.values(state.sentenceErrors).filter(error => error.nextDue && error.nextDue <= today).length
+      + Object.values(state.wordErrors).filter(error => error.inNotebook && error.nextDue && error.nextDue <= today).length;
+    const item = currentStudyItem();
+    const rest = getModeForDate(today) === 'rest';
+    return `
+      <div class="view home-simple">
+        ${pageHeader('Today · 首页', rest ? '今天休息，也可以轻量练几句' : '先听一句，再想中文', rest ? '休息日不会影响连续记录。' : '一次只看一张句子卡，听完、看答案、选择掌握程度。')}
+        <section class="home-number-grid">
+          <div class="card home-number"><strong>${doneToday}</strong><span>今天已完成</span></div>
+          <div class="card home-number"><strong>${dueCount}</strong><span>待复习</span></div>
+          <div class="card home-number"><strong>${redoCount}</strong><span>需要重做</span></div>
+        </section>
+        <section class="card home-continue-card">
+          <p class="eyebrow">继续学习</p>
+          <h3>${item ? studyProgressLabel(studyQueue(), item) : '准备第一句'}</h3>
+          <p>${item ? studySentenceHTMLPlain(item.en) : '还没有学习内容'}</p>
+          <button class="btn btn-wide" type="button" data-action="home-continue">继续学习</button>
+        </section>
+      </div>`;
+  }
+
+  function studySentenceHTMLPlain(text) {
+    return escapeHTML(String(text || '').slice(0, 120));
   }
 
   function priorityTasksForMode(mode, tasks) {
@@ -2597,38 +2699,51 @@
     state.studyResume.task = studyTask;
     queueSave();
     return `
-      <div class="view">
-        ${pageHeader('Study · 句子学习', '一句只练一件事', '开启需要的任务，也可以随时跳过；同一个句子不必一次做完全部要求。')}
-        <div class="task-chip-row">${tasks.map(task => `<button class="task-chip ${studyTask === task.key ? 'active' : ''}" type="button" data-action="set-study-task" data-task="${task.key}">${task.label}</button>`).join('')}</div>
-        <section class="card study-card">
-          <div class="study-card-top">
-            <span class="tag">${studyProgressLabel(queue, item)}</span>
-            <div class="button-row">
-              <button class="icon-toggle ${annotation.favorite ? 'active' : ''}" type="button" data-action="study-favorite">${annotation.favorite ? '已收藏' : '收藏'}</button>
-              <button class="icon-toggle" type="button" data-action="add-study-review">加入复习</button>
+      <div class="view study-focus-view">
+        <div class="study-focus-top">
+          <button class="text-action" type="button" data-action="study-prev">上一句</button>
+          <span>${studyProgressLabel(queue, item)}</span>
+          <button class="text-action ${annotation.favorite ? 'active' : ''}" type="button" data-action="study-favorite">${annotation.favorite ? '已收藏' : '收藏'}</button>
+        </div>
+        <section class="card study-card study-focus-card ${state.studyResume.revealed ? 'revealed' : ''}">
+          <div class="study-main-sentence" role="button" tabindex="0" data-action="study-play-sentence" title="点句子播放整句；点带下划线的单词查看释义">
+            ${sentenceTextHTML(item.en)}
+            <span class="sentence-play-hint">${studyPlayBlocked ? '▶ 点一下播放整句' : '▶ 点句子重新播放'}</span>
+          </div>
+          ${state.studyResume.revealed ? `
+            <div class="study-answer-reveal">
+              <p class="eyebrow">中文意思</p>
+              <h3>${escapeHTML(item.zh)}</h3>
+              ${annotation.note ? `<div class="review-note"><strong>上次笔记</strong>${escapeHTML(annotation.note)}</div>` : ''}
             </div>
-          </div>
-          <h2 class="study-main-sentence">${sentenceTextHTML(item.en)}</h2>
-          ${renderStudyPanel(item)}
-          <div class="button-row study-step-buttons">
-            <button class="btn btn-secondary" type="button" data-action="study-prev">上一句</button>
-            <button class="btn" type="button" data-action="study-next">下一句</button>
-          </div>
-        </section>
-        <section class="card study-notes-card">
-          <div class="toolbar">
-            <h3 class="section-heading">句子笔记</h3>
-            <label class="inline-select">难度
-              <select class="select-input" data-study-difficulty>
-                <option value="easy" ${annotation.difficulty === 'easy' ? 'selected' : ''}>简单</option>
-                <option value="medium" ${annotation.difficulty === 'medium' ? 'selected' : ''}>中等</option>
-                <option value="hard" ${annotation.difficulty === 'hard' ? 'selected' : ''}>困难</option>
-              </select>
-            </label>
-          </div>
-          <textarea class="text-area" id="studyNote" data-study-note placeholder="语法点、易错提醒、自己的记忆方法">${escapeHTML(annotation.note || '')}</textarea>
-          <label class="field-label">标签（用逗号分开）<input class="text-input" id="studyTags" data-study-tags value="${escapeHTML((annotation.tags || []).join(', '))}"></label>
-          <button class="btn btn-small btn-secondary" type="button" data-action="study-save-note">保存笔记</button>
+            <div class="study-mastery-grid">
+              <button type="button" data-action="rate-study-card" data-rating="unknown"><strong>陌生</strong><small>稍后再看</small></button>
+              <button type="button" data-action="rate-study-card" data-rating="fuzzy"><strong>模糊</strong><small>明天再练</small></button>
+              <button type="button" data-action="rate-study-card" data-rating="familiar"><strong>熟练</strong><small>3 天后</small></button>
+              <button type="button" data-action="rate-study-card" data-rating="mastered"><strong>掌握</strong><small>14 天后</small></button>
+            </div>` : `
+            <div class="study-reveal-area">
+              <p>先听英文，在心里或口头想中文。</p>
+              <button class="btn btn-wide" type="button" data-action="study-reveal">看中文</button>
+            </div>`}
+          <button class="more-practice-toggle" type="button" data-action="toggle-study-more">${studyMoreOpen ? '收起更多练习' : '更多练习：翻译、听写、跟读、笔记'}</button>
+          ${studyMoreOpen ? `
+            <div class="study-more-drawer">
+              <div class="task-chip-row">${tasks.filter(task => task.key !== 'meaning').map(task => `<button class="task-chip ${studyTask === task.key ? 'active' : ''}" type="button" data-action="set-study-task" data-task="${task.key}">${task.label}</button>`).join('')}</div>
+              ${studyTask === 'meaning' ? '<p class="section-description">选择翻译、听写、听力、跟读或查看下方笔记。</p>' : renderStudyPanel(item)}
+              <section class="study-notes-inner">
+                <label class="inline-select">难度
+                  <select class="select-input" data-study-difficulty>
+                    <option value="easy" ${annotation.difficulty === 'easy' ? 'selected' : ''}>简单</option>
+                    <option value="medium" ${annotation.difficulty === 'medium' ? 'selected' : ''}>中等</option>
+                    <option value="hard" ${annotation.difficulty === 'hard' ? 'selected' : ''}>困难</option>
+                  </select>
+                </label>
+                <textarea class="text-area" id="studyNote" data-study-note placeholder="语法点、易错提醒、自己的记忆方法">${escapeHTML(annotation.note || '')}</textarea>
+                <label class="field-label">标签（用逗号分开）<input class="text-input" id="studyTags" data-study-tags value="${escapeHTML((annotation.tags || []).join(', '))}"></label>
+                <button class="btn btn-small btn-secondary" type="button" data-action="study-save-note">保存笔记</button>
+              </section>
+            </div>` : ''}
         </section>
       </div>`;
   }
@@ -2874,29 +2989,87 @@
     const queue = studyQueue();
     const current = currentStudyItem();
     const index = Math.max(0, queue.findIndex(item => current && item.key === current.key));
-    const nextIndex = clamp(index + direction, 0, queue.length - 1);
+    const requeueKeys = Array.isArray(state.studyResume.requeueKeys) ? state.studyResume.requeueKeys.slice() : [];
+    let nextIndex = clamp(index + direction, 0, queue.length - 1);
+    let nextItemId = queue[nextIndex] ? queue[nextIndex].key : '';
+    if (direction > 0 && index >= queue.length - 1 && requeueKeys.length) {
+      const requeuedId = requeueKeys.shift();
+      const requeuedIndex = queue.findIndex(item => item.key === requeuedId);
+      if (requeuedIndex >= 0) {
+        nextIndex = requeuedIndex;
+        nextItemId = requeuedId;
+      }
+    }
     studyTask = state.studyResume.task || studyTask;
     state.studyResume = {
-      itemId: queue[nextIndex] ? queue[nextIndex].key : '', task: studyTask, index: nextIndex,
-      draft: '', revealed: false, hideZh: false, hideEn: false, wordInputs: [], meaningScore: null
+      itemId: nextItemId, task: studyTask, index: nextIndex,
+      draft: '', revealed: false, hideZh: false, hideEn: false, wordInputs: [], meaningScore: null, requeueKeys
     };
     activeReviewKey = '';
     speechAttempt.active = false;
+    studyMoreOpen = false;
     cancelSpeech();
     queueSave();
     render();
+    scheduleStudyAutoplay();
   }
 
-  async function playStudyFull() {
+  function rateStudyCard(rating) {
+    const item = currentStudyItem();
+    if (!item) return;
+    const card = ensureReviewCard(item, 'meaning', item.source);
+    rateReviewCard(card.key, rating);
+    saveAnnotation(item.key, { lastMastery: rating });
+    const requeueKeys = Array.isArray(state.studyResume.requeueKeys) ? state.studyResume.requeueKeys.slice() : [];
+    if (rating === 'unknown' && !requeueKeys.includes(item.key)) requeueKeys.push(item.key);
+    if (rating !== 'unknown') {
+      const index = requeueKeys.indexOf(item.key);
+      if (index >= 0) requeueKeys.splice(index, 1);
+    }
+    state.studyResume.requeueKeys = requeueKeys;
+    reviewSessionKeys.push(card.key);
+    state.studyResume.revealed = false;
+    state.studyResume.draft = '';
+    state.studyResume.meaningScore = null;
+    moveStudy(1);
+    showToast(rating === 'unknown' ? '已标记陌生，稍后会再次复习。' : '掌握程度已保存，继续下一句。', 'success');
+  }
+
+  function scheduleStudyAutoplay() {
+    clearTimeout(studyAutoTimer);
+    if (activeView !== 'study') return;
+    const item = currentStudyItem();
+    if (!item || item.source !== 'course' || !item.audioId) return;
+    studyAutoTimer = setTimeout(() => playStudyFull(false), 160);
+  }
+
+  async function playStudyFull(userInitiated = true) {
     const item = currentStudyItem();
     if (!item) return;
     if (item.source !== 'course' || !item.audioId) {
       showToast('这条每日句子的标准声音还没有准备好，可以先做理解或听写。', 'error');
       return;
     }
-    do {
-      await playAudioFiles([audioPathFor(item.audioId)], Number(state.preferences.speechRate) || (studyTask === 'speaking' ? 0.8 : Number(state.settings.defaultRate) || 0.9));
-    } while (studyLoop && currentStudyItem() && currentStudyItem().key === item.key);
+    try {
+      do {
+        const rate = studyTask === 'speaking'
+          ? Number(state.preferences.speechRate) || 0.8
+          : Number(state.settings.defaultRate) || 0.9;
+        await playAudioFiles([audioPathFor(item.audioId)], rate);
+      } while (studyLoop && currentStudyItem() && currentStudyItem().key === item.key);
+      if (userInitiated) {
+        audioUnlocked = true;
+        studyPlayBlocked = false;
+        render();
+      }
+    } catch (error) {
+      if (error && (error.name === 'NotAllowedError' || /not allowed|interact/i.test(error.message || ''))) {
+        studyPlayBlocked = true;
+        render();
+        return;
+      }
+      showToast(error && error.message ? error.message : '这条声音暂时无法播放。', 'error');
+    }
   }
 
   async function playStudyChunk(groupIndex) {
@@ -3758,6 +3931,7 @@
       return;
     }
     if (action === 'toggle-task') { toggleTask(target.dataset.date, target.dataset.task); return; }
+    if (action === 'home-continue') { setView('study'); return; }
     if (action === 'open-task') { closeModal(); setView(target.dataset.target || 'today'); return; }
     if (action === 'lookup-word') { await openWordCard(target.dataset.word || ''); return; }
     if (action === 'play-word-audio') { await playWordAudio(target.dataset.word || '', target.dataset.url || ''); return; }
@@ -3850,6 +4024,8 @@
       render();
       return;
     }
+    if (action === 'toggle-study-more') { studyMoreOpen = !studyMoreOpen; render(); return; }
+    if (action === 'rate-study-card') { rateStudyCard(target.dataset.rating || 'unknown'); return; }
     if (action === 'study-reveal') {
       saveStudyResume({ revealed: !state.studyResume.revealed });
       render();
@@ -3866,6 +4042,12 @@
       return;
     }
     if (action === 'study-play-full') { playStudyFull(); return; }
+    if (action === 'study-play-sentence') {
+      audioUnlocked = true;
+      studyPlayBlocked = false;
+      playStudyFull(true);
+      return;
+    }
     if (action === 'study-toggle-loop') { studyLoop = !studyLoop; render(); return; }
     if (action === 'study-toggle-en') { saveStudyResume({ hideEn: !state.studyResume.hideEn }); render(); return; }
     if (action === 'study-toggle-zh') { saveStudyResume({ hideZh: !state.studyResume.hideZh }); render(); return; }
@@ -4518,12 +4700,56 @@
       state.preferences.tasks = { meaning: true, translation: false, listening: true, dictation: false, speaking: false };
       const enabled = enabledStudyTasks().map(task => task.key).join(',');
       assert(enabled === 'meaning,listening', `任务开关异常：${enabled}`);
-      studyTask = 'translation';
+      studyTask = 'meaning';
+      studyMoreOpen = false;
       state.studyResume.itemId = '';
+      state.studyResume.revealed = false;
       const html = renderStudy();
-      assert(html.includes('学习') && html.includes('理解') && html.includes('听力'), '单句任务卡没有按开关显示');
-      assert(!html.includes('data-task="translation"'), '关闭的翻译任务仍然出现');
-      return '只显示理解与听力，翻译和听写不会强制出现';
+      assert(html.includes('看中文') && html.includes('study-play-sentence'), '核心卡片没有自动播放或看中文入口');
+      assert(!html.includes('id="studyNote"') && !html.includes('data-word-input'), '默认卡片加载了多余练习');
+      studyMoreOpen = true;
+      const drawer = renderStudy();
+      assert(!drawer.includes('data-task="translation"'), '关闭的翻译任务仍然出现');
+      assert(drawer.includes('data-task="listening"'), '开启的听力练习没有进入更多抽屉');
+      studyMoreOpen = false;
+      return '默认只有听力与中文，更多练习按需展开';
+    });
+
+    await record('核心卡片看中文后显示四档自评并保存下一句', async () => {
+      activeView = 'review';
+      state.reviewCards = {};
+      state.studyResume.itemId = '';
+      state.studyResume.revealed = false;
+      state.studyResume.draft = '';
+      state.studyResume.requeueKeys = [];
+      let html = renderStudy();
+      assert(html.includes('看中文'), '卡片正面没有看中文');
+      state.studyResume.revealed = true;
+      html = renderStudy();
+      assert(html.includes('陌生') && html.includes('模糊') && html.includes('熟练') && html.includes('掌握'), '背面缺少四档自评');
+      const first = currentStudyItem();
+      rateStudyCard('familiar');
+      assert(Object.keys(state.reviewCards).length === 1, '掌握程度没有保存到复习');
+      assert(currentStudyItem().key !== first.key, '选择掌握后没有直接进入下一句');
+      assert(state.studyResume.revealed === false, '下一句没有重新隐藏中文');
+      return `${first.key} → 下一句，3 天后复习`;
+    });
+
+    await record('退出检查点能立即恢复原句、原任务和输入', async () => {
+      state.studyResume = {
+        itemId: courseSentenceItems()[3].id, task: 'translation', index: 3,
+        draft: 'my draft before exit', revealed: true, wordInputs: ['wa', 'ke'], requeueKeys: []
+      };
+      activeView = 'study';
+      studyTask = 'translation';
+      saveCheckpoint();
+      state.studyResume = { itemId: '', task: 'meaning', index: 0, draft: '', revealed: false, wordInputs: [], requeueKeys: [] };
+      const checkpoint = restoreCheckpoint();
+      assert(checkpoint && checkpoint.activeView === 'study', '没有恢复当前页面');
+      assert(state.studyResume.itemId === courseSentenceItems()[3].id, '没有恢复当前句子');
+      assert(state.studyResume.task === 'translation', '没有恢复当前任务');
+      assert(state.studyResume.draft === 'my draft before exit', '没有恢复草稿');
+      return '页面 / 句子 / 任务 / 草稿全部恢复';
     });
 
     await record('任意句子单词可查看词卡并包含课程释义', async () => {
@@ -4741,7 +4967,12 @@
       showToast('英语学习台已安装到主屏幕。', 'success');
       $('#installButton').classList.remove('show');
     });
+    document.addEventListener('visibilitychange', () => {
+      if (document.visibilityState === 'hidden') forceSaveProgress();
+    });
+    window.addEventListener('pagehide', forceSaveProgress);
     window.addEventListener('beforeunload', () => {
+      forceSaveProgress();
       if (speechRunToken) cancelSpeech();
     });
   }
@@ -4753,8 +4984,10 @@
     if (queryDate && /^\d{4}-\d{2}-\d{2}$/.test(queryDate)) simulatedDate = queryDate;
     audioManifest = normalizeAudioManifest(window.ENGLISH_STUDIO_AUDIO);
     bindEvents();
+    const checkpoint = restoreCheckpoint();
     const requestedView = params.get('view');
     if (['today', 'study', 'review', 'reading', 'more', 'listening', 'sentences', 'errors', 'records', 'settings'].includes(requestedView)) activeView = requestedView;
+    else if (checkpoint && ['today', 'study', 'review', 'reading', 'more', 'listening', 'sentences'].includes(checkpoint.activeView)) activeView = checkpoint.activeView;
     else if (window.location.hash === '#listening') activeView = 'listening';
     else if (window.location.hash === '#settings') activeView = 'settings';
     if (activeView === 'sentences') prepareSentenceView();
@@ -4763,6 +4996,7 @@
       : ['errors', 'records', 'settings'].includes(activeView) ? 'more' : activeView;
     $$('.nav-button').forEach(button => button.classList.toggle('active', button.dataset.view === initialNavView));
     render();
+    if (activeView === 'study') scheduleStudyAutoplay();
     await registerServiceWorker();
     if (params.get('selftest') === '1') {
       const results = runSelfTests();
