@@ -1,7 +1,7 @@
 (function () {
   'use strict';
 
-  const APP_VERSION = '1.0.0';
+  const APP_VERSION = '2.0.0';
   const SCHEMA_VERSION = 1;
   const DB_NAME = 'englishStudioDB';
   const DB_VERSION = 1;
@@ -20,9 +20,10 @@
   let waitingWorker = null;
   let pendingImportState = null;
   let saveTimer = null;
-  let speechVoices = [];
   let speechRunToken = 0;
   let isSpeechPlaying = false;
+  let currentAudio = null;
+  let audioManifest = { revision: 'pending', files: [] };
   let simulatedDate = '';
 
   const FALLBACK_KEY = 'englishStudioFallbackState';
@@ -320,7 +321,7 @@
   function tasksForMode(mode) {
     const common = {
       prep: [
-        { id: 'prep-voice', title: '完成 TTS 与离线语音检查', desc: '确认英语语音能逐项播放，并按提示完成手机离线语音测试。', minutes: 15, action: 'settings' },
+      { id: 'prep-audio', title: '确认预合成音频包', desc: '云端音频包生成后，播放测试音频并完成一次离线验收。', minutes: 15, action: 'settings' },
         { id: 'prep-placement', title: '完成短分级测试', desc: '从 L1–L3 各抽取少量条目，确定听力起点。', minutes: 20, action: 'listening' }
       ],
       rest: [],
@@ -556,45 +557,22 @@
     return labels[type] || type;
   }
 
-  function refreshVoices() {
-    try {
-      speechVoices = window.speechSynthesis ? window.speechSynthesis.getVoices() : [];
-    } catch (error) {
-      speechVoices = [];
-    }
-    return speechVoices;
-  }
-
-  function englishVoices() {
-    if (!speechVoices.length) refreshVoices();
-    return speechVoices.filter(voice => /^en([-_]|$)/i.test(voice.lang || ''));
-  }
-
-  function getSelectedVoice() {
-    const available = englishVoices();
-    if (!available.length) return null;
-    return available.find(voice => voice.voiceURI === state.settings.voiceURI) || available[0];
-  }
-
-  function waitForVoices() {
-    return new Promise(resolve => {
-      refreshVoices();
-      let settled = false;
-      const finish = () => {
-        if (settled) return;
-        settled = true;
-        refreshVoices();
-        resolve(speechVoices);
-      };
-      if (window.speechSynthesis) window.speechSynthesis.addEventListener('voiceschanged', finish, { once: true });
-      setTimeout(finish, 850);
-    });
+  function normalizeAudioManifest(raw) {
+    return {
+      revision: raw && raw.revision ? String(raw.revision) : 'pending',
+      voice: raw && raw.voice ? String(raw.voice) : 'en-US-AvaMultilingualNeural',
+      files: raw && Array.isArray(raw.files) ? raw.files.filter(Boolean) : []
+    };
   }
 
   function cancelSpeech() {
     speechRunToken += 1;
     isSpeechPlaying = false;
-    if (window.speechSynthesis) window.speechSynthesis.cancel();
+    if (currentAudio) {
+      try { currentAudio.pause(); } catch (_) {}
+      try { currentAudio.removeAttribute('src'); currentAudio.load(); } catch (_) {}
+      currentAudio = null;
+    }
     updatePlaybackUI();
   }
 
@@ -611,54 +589,44 @@
     orb.textContent = isSpeechPlaying ? '■' : '▶';
   }
 
-  function speakText(text, rate = 1) {
+  function audioPathFor(itemId, chunkIndex = null) {
+    const suffix = chunkIndex == null ? 'full' : `c${String(chunkIndex + 1).padStart(2, '0')}`;
+    return `audio/${String(itemId).toLowerCase()}-${suffix}.mp3`;
+  }
+
+  function playOneAudio(path, rate, token) {
     return new Promise((resolve, reject) => {
-      if (!window.speechSynthesis || typeof SpeechSynthesisUtterance === 'undefined') {
-        reject(new Error('当前浏览器不支持 TTS。请使用最新版 Chrome 或 Edge。'));
-        return;
-      }
-      const voice = getSelectedVoice();
-      if (!voice) {
-        reject(new Error('没有检测到英语语音。请在“设置与数据”运行语音检查并安装离线英语语音包。'));
-        return;
-      }
-      const utterance = new SpeechSynthesisUtterance(text);
-      utterance.voice = voice;
-      utterance.lang = voice.lang || 'en-US';
-      utterance.rate = clamp(Number(rate) || 1, 0.5, 1.35);
-      utterance.pitch = 1;
-      utterance.volume = 1;
-      const token = speechRunToken;
+      if (token !== speechRunToken) { resolve(); return; }
+      const audio = new Audio(path);
+      currentAudio = audio;
+      audio.preload = 'auto';
+      audio.playbackRate = clamp(Number(rate) || 1, 0.5, 1.35);
+      audio.preservesPitch = true;
+      audio.webkitPreservesPitch = true;
       let done = false;
-      const complete = (error) => {
+      const complete = error => {
         if (done) return;
         done = true;
-        if (token !== speechRunToken) {
-          resolve();
-        } else if (error) {
-          reject(error);
-        } else {
-          resolve();
-        }
+        if (currentAudio === audio) currentAudio = null;
+        if (token !== speechRunToken) resolve();
+        else if (error) reject(error);
+        else resolve();
       };
-      utterance.onend = () => complete(null);
-      utterance.onerror = event => {
-        if (event.error === 'canceled' || event.error === 'interrupted') complete(null);
-        else complete(new Error(`语音播放失败：${event.error || '未知错误'}`));
-      };
-      window.speechSynthesis.speak(utterance);
+      audio.addEventListener('ended', () => complete(null), { once: true });
+      audio.addEventListener('error', () => complete(new Error(`音频文件缺失或无法播放：${path}`)), { once: true });
+      audio.play().catch(() => complete(new Error(`音频播放失败：${path}`)));
     });
   }
 
-  async function speakParts(parts, rate) {
+  async function playAudioFiles(paths, rate) {
     cancelSpeech();
     const token = speechRunToken;
     setPlaybackUI(true);
     try {
-      for (let index = 0; index < parts.length; index += 1) {
+      for (let index = 0; index < paths.length; index += 1) {
         if (token !== speechRunToken) return;
-        await speakText(parts[index], rate);
-        if (index < parts.length - 1) await new Promise(resolve => setTimeout(resolve, 380));
+        await playOneAudio(paths[index], rate, token);
+        if (index < paths.length - 1) await new Promise(resolve => setTimeout(resolve, 260));
       }
     } finally {
       if (token === speechRunToken) setPlaybackUI(false);
@@ -897,7 +865,7 @@
 
     return `
       <div class="view">
-        ${pageHeader('Listening Lab · 听力实验室', '固定难度，逐块重建', '每一条都单独生成 TTS：先听辨，再听写，最后跟读和复述。听不清就停在短块，不盲目重复整句。')}
+        ${pageHeader('Listening Lab · 听力实验室', '固定难度，逐块重建', '每一条都使用预合成年轻女声 MP3：先听辨，再听写，最后跟读和复述。听不清就停在短块，不盲目重复整句。')}
         ${placementPanel}
         ${dueErrors.length ? `<div class="notice"><span>↻</span><div><strong>有 ${dueErrors.length} 条到期错题</strong>复习优先于新单元，避免只学新的、不回收旧的。</div><button class="btn btn-small btn-soft" type="button" data-action="start-due-review">开始到期复习</button></div>` : ''}
         <div class="level-tabs">
@@ -1377,13 +1345,10 @@
   }
 
   function renderSettings() {
-    const voices = englishVoices();
-    const selectedVoice = getSelectedVoice();
-    const voiceStatus = selectedVoice
-      ? (selectedVoice.localService
-        ? `<div class="voice-status ok"><strong>已检测到本地英语语音：${escapeHTML(selectedVoice.name)}</strong><br>语言：${escapeHTML(selectedVoice.lang)} · 安装后仍需开启飞机模式实测一次。</div>`
-        : `<div class="voice-status bad"><strong>当前英语语音可能依赖网络：${escapeHTML(selectedVoice.name)}</strong><br>请选择标有“离线”的语音；如果列表中没有，请安装安卓/系统的英语离线语音包，再用飞机模式测试。</div>`)
-      : '<div class="voice-status bad"><strong>尚未检测到英语语音</strong><br>先在手机系统设置中安装 Google 文本转语音的英语离线数据，再返回本页重新检测。</div>';
+    const audioReady = Array.isArray(audioManifest.files) && audioManifest.files.length > 0;
+    const audioStatus = audioReady
+      ? `<div class="voice-status ok"><strong>预合成音频包已就绪</strong><br>${audioManifest.files.length} 个 MP3 · 修订 ${escapeHTML(audioManifest.revision || 'unknown')} · 固定年轻女声，不再调用手机 TTS。</div>`
+      : '<div class="voice-status bad"><strong>音频文件尚未生成</strong><br>云端音频生成任务完成后，本站会更新离线缓存。不要把浏览器 TTS 作为后备方案。</div>';
     const swStatus = 'serviceWorker' in navigator
       ? (window.isSecureContext ? '支持离线缓存（HTTPS 或 localhost）' : '当前地址不能注册离线缓存；请使用 GitHub Pages 的 HTTPS 地址')
       : '当前浏览器不支持 Service Worker';
@@ -1391,28 +1356,23 @@
 
     return `
       <div class="view">
-        ${pageHeader('Settings · 设置与数据', '语音、离线与进度保护', '代码更新和浏览器数据库分开保存。更新不会覆盖学习记录，但更换网址或清理站点数据前必须导出备份。')}
-        ${!offlineConfirmed ? '<div class="notice"><span>!</span><div><strong>离线验收还没完成</strong>安装 PWA 后，先联网播放一次；再打开飞行模式，重新打开网站并播放下面的测试句。确认有声后再勾选。</div></div>' : '<div class="notice success"><span>✓</span><div><strong>已确认离线语音测试</strong>请继续使用同一个 GitHub Pages 地址，避免本地进度彼此隔离。</div></div>'}
+        ${pageHeader('Settings · 设置与数据', '预合成音频、离线与进度保护', '网站播放随站缓存的 MP3，不再依赖 vivo、安卓或浏览器的英语 TTS。代码更新和 IndexedDB 学习记录分开保存。')}
+        ${!offlineConfirmed ? '<div class="notice"><span>!</span><div><strong>音频离线验收还没完成</strong>音频包生成并安装后，先联网播放一次；再开启飞行模式重新打开应用并播放下面的测试音频。确认有声后再勾选。</div></div>' : '<div class="notice success"><span>✓</span><div><strong>已确认离线音频播放</strong>请继续使用同一个 GitHub Pages 地址，避免本地进度彼此隔离。</div></div>'}
         <div class="settings-grid">
           <section class="card setting-group">
-            <h3>语音与播放</h3>
-            <p>网站使用浏览器 TTS，不把整段文章自动切句。每个词块和句子由课程数据单独控制。</p>
-            ${voiceStatus}
-            <label class="field-label">英语语音
-              <select class="select-input" data-setting="voiceURI">
-                ${voices.length ? voices.map(voice => `<option value="${escapeHTML(voice.voiceURI)}" ${selectedVoice && selectedVoice.voiceURI === voice.voiceURI ? 'selected' : ''}>${voice.localService ? '离线' : '可能联网'} · ${escapeHTML(voice.name)} · ${escapeHTML(voice.lang)}</option>`).join('') : '<option value="">未检测到英语语音</option>'}
-              </select>
-            </label>
+            <h3>预合成音频与播放</h3>
+            <p>音频由 GitHub Actions 使用年轻神经女声提前生成。单词、整句和句子内部短语各自对应独立 MP3，手机只负责普通音频播放。</p>
+            ${audioStatus}
             <div class="button-row">
-              <button class="btn btn-soft" type="button" data-action="voice-test">播放测试句</button>
-              <button class="btn btn-secondary" type="button" data-action="voice-refresh">重新检测语音</button>
+              <button class="btn btn-soft" type="button" data-action="audio-test">播放音频测试</button>
+              <button class="btn btn-secondary" type="button" data-action="audio-refresh">刷新音频清单</button>
             </div>
             <label class="field-label">默认语速
               <select class="select-input" data-setting="defaultRate">
                 ${[0.65, 0.75, 0.8, 0.9, 1, 1.1, 1.15].map(rate => `<option value="${rate}" ${Math.abs(Number(state.settings.defaultRate) - rate) < 0.01 ? 'selected' : ''}>${rate}×</option>`).join('')}
               </select>
             </label>
-            <button class="btn ${offlineConfirmed ? 'btn-secondary' : ''}" type="button" data-action="confirm-offline-voice">${offlineConfirmed ? '重新记录离线语音验收' : '我已用飞机模式确认离线有声'}</button>
+            <button class="btn ${offlineConfirmed ? 'btn-secondary' : ''}" type="button" data-action="confirm-offline-audio">${offlineConfirmed ? '重新记录离线音频验收' : '我已用飞机模式确认离线音频有声'}</button>
           </section>
 
           <section class="card setting-group">
@@ -1442,7 +1402,7 @@
             <h3>离线与更新</h3>
             <p>${escapeHTML(swStatus)}</p>
             <div class="voice-status ${waitingWorker ? 'bad' : 'ok'}">
-              ${waitingWorker ? '<strong>发现新版本，等待更新</strong><br>先导出备份，再点击下方按钮应用更新。IndexedDB 学习记录不会被清理。' : '<strong>当前程序版本 1.0.0</strong><br>Service Worker 只清理旧程序缓存，不操作学习数据库。'}
+              ${waitingWorker ? '<strong>发现新版本，等待更新</strong><br>先导出备份，再点击下方按钮应用更新。IndexedDB 学习记录不会被清理。' : '<strong>当前程序版本 2.0.0</strong><br>Service Worker 只清理旧程序与旧音频缓存，不操作学习数据库。'}
             </div>
             <div class="button-row">
               <button class="btn btn-secondary" type="button" data-action="check-update">检查更新</button>
@@ -1461,7 +1421,7 @@
     if (activeSession.phase === 'dictation') meta.textContent = `已重播 ${activeSession.replays} 次。写错可以重试；连续三遍仍不会，直接查看答案。`;
   }
 
-  async function playCurrentItem(parts) {
+  async function playCurrentItem() {
     if (!activeSession) return;
     const item = currentSessionItem();
     if (!item) return;
@@ -1472,7 +1432,7 @@
     activeSession.replays += 1;
     refreshReplayLabels();
     try {
-      await speakParts(parts || item.chunks, activeSession.rate);
+      await playAudioFiles([audioPathFor(item.id)], activeSession.rate);
     } catch (error) {
       showToast(error.message, 'error');
     }
@@ -1486,7 +1446,7 @@
     activeSession.replays += 1;
     refreshReplayLabels();
     try {
-      await speakParts([item.chunks[index]], activeSession.rate);
+      await playAudioFiles([audioPathFor(item.id, index)], activeSession.rate);
     } catch (error) {
       showToast(error.message, 'error');
     }
@@ -1496,7 +1456,7 @@
     const item = getItem(itemId);
     if (!item) return;
     try {
-      await speakParts(item.chunks, state.settings.defaultRate);
+      await playAudioFiles([audioPathFor(item.id)], state.settings.defaultRate);
     } catch (error) {
       showToast(error.message, 'error');
     }
@@ -1782,7 +1742,7 @@
     if (action === 'play-level-example') {
       const level = getLevel(activeLevel);
       if (level) {
-        try { await speakParts(level.units[0].items[0].chunks, level.defaultRate); } catch (error) { showToast(error.message, 'error'); }
+        try { await playAudioFiles([audioPathFor(level.units[0].items[0].id)], level.defaultRate); } catch (error) { showToast(error.message, 'error'); }
       }
       return;
     }
@@ -1836,19 +1796,24 @@
       }
       return;
     }
-    if (action === 'voice-test') {
+    if (action === 'audio-test') {
       try {
-        await speakParts(['This is an offline voice test.', 'Please listen and repeat.'], state.settings.defaultRate);
-        showToast('测试句播放完成。请再用飞机模式重复一次。', 'success');
+        await playAudioFiles([audioPathFor('L1-U1-01')], state.settings.defaultRate);
+        showToast('测试音频播放完成。再开启飞机模式重复一次。', 'success');
       } catch (error) { showToast(error.message, 'error'); }
       return;
     }
-    if (action === 'voice-refresh') { await waitForVoices(); render(); showToast(`检测到 ${englishVoices().length} 个英语语音。`, englishVoices().length ? 'success' : 'error'); return; }
-    if (action === 'confirm-offline-voice') {
+    if (action === 'audio-refresh') {
+      audioManifest = normalizeAudioManifest(window.ENGLISH_STUDIO_AUDIO);
+      render();
+      showToast(audioManifest.files.length ? `已载入 ${audioManifest.files.length} 个预合成音频。` : '音频包尚未生成。', audioManifest.files.length ? 'success' : 'error');
+      return;
+    }
+    if (action === 'confirm-offline-audio') {
       state.settings.offlineVoiceConfirmed = true;
       await saveStateNow();
       render();
-      showToast('已记录：飞机模式下仍能播放英语语音。', 'success');
+      showToast('已记录：飞机模式下仍能播放预合成英语音频。', 'success');
       return;
     }
     if (action === 'check-update') {
@@ -1883,7 +1848,7 @@
     openModal('开始使用前，只做三件事', `
       <div class="task-list">
         <div class="task-item"><span class="tag">1</span><div class="task-main"><p class="task-title">安装到主屏幕</p><p class="task-meta">通过 GitHub Pages 的 HTTPS 地址首次联网打开，再安装 PWA，之后才能稳定离线使用。</p></div></div>
-        <div class="task-item"><span class="tag">2</span><div class="task-main"><p class="task-title">运行语音检查</p><p class="task-meta">确认英语 TTS 正常，再安装安卓离线英语语音包并用飞机模式测试。</p></div></div>
+        <div class="task-item"><span class="tag">2</span><div class="task-main"><p class="task-title">确认音频包与离线缓存</p><p class="task-meta">等待云端年轻女声 MP3 生成并缓存，再用飞机模式播放测试音频。</p></div></div>
         <div class="task-item"><span class="tag">3</span><div class="task-main"><p class="task-title">完成短分级与启动任务</p><p class="task-meta">12 月 31 日休息；1 月 1–5 日轻量启动；1 月 6–7 日保底；1 月 8 日进入六小时寒假。</p></div></div>
       </div>`, '<button class="btn btn-secondary" type="button" data-action="close-modal">先看看</button><button class="btn" type="button" data-action="open-task" data-target="settings">去语音检查</button>');
   }
@@ -1933,6 +1898,17 @@
       assert(items.length === 192, `条目数量 ${items.length}`);
       assert(units.every(unit => unit.items.length === 8), '存在非 8 项单元');
       return `${DATA.levels.length} 级 / ${units.length} 单元 / ${items.length} 条目`;
+    });
+    test('预合成音频路径覆盖全部整项与短语切片', () => {
+      const paths = [];
+      DATA.levels.forEach(level => level.units.forEach(unit => unit.items.forEach(item => {
+        paths.push(audioPathFor(item.id));
+        item.chunks.forEach((chunk, index) => paths.push(audioPathFor(item.id, index)));
+      })));
+      assert(paths.length === 517, `音频路径 ${paths.length}`);
+      assert(new Set(paths).size === 517, '音频路径存在重复');
+      assert(paths.every(path => path.endsWith('.mp3')), '存在非 MP3 路径');
+      return '192 个整项 + 325 个短语切片 = 517 个唯一 MP3';
     });
     test('每级词数与固定难度一致', () => {
       const limits = { L1: [1, 3], L2: [3, 5], L3: [6, 10], L4: [10, 16] };
@@ -2116,7 +2092,7 @@
         } else {
           state.settings[key] = key === 'defaultRate' ? Number(target.value) : target.value;
           queueSave();
-          if (key === 'voiceURI') showToast('英语语音已切换。', 'success');
+          if (key === 'defaultRate') showToast('默认播放速度已更新。', 'success');
         }
       }
       if (target.matches('[data-import-file]')) importJsonFile(target.files && target.files[0]);
@@ -2156,18 +2132,7 @@
     const params = new URLSearchParams(window.location.search);
     const queryDate = params.get('testDate');
     if (queryDate && /^\d{4}-\d{2}-\d{2}$/.test(queryDate)) simulatedDate = queryDate;
-    await waitForVoices();
-    if (!state.settings.voiceURI && englishVoices().length) {
-      const detectedEnglish = englishVoices();
-      const localEnglish = detectedEnglish.filter(voice => voice.localService);
-      const preferred = localEnglish.find(voice => /zira/i.test(voice.name))
-        || localEnglish.find(voice => /en-us/i.test(voice.lang))
-        || localEnglish[0]
-        || detectedEnglish.find(voice => /zira/i.test(voice.name))
-        || detectedEnglish[0];
-      state.settings.voiceURI = preferred.voiceURI;
-      queueSave();
-    }
+    audioManifest = normalizeAudioManifest(window.ENGLISH_STUDIO_AUDIO);
     bindEvents();
     const requestedView = params.get('view');
     if (['today', 'listening', 'errors', 'records', 'settings'].includes(requestedView)) activeView = requestedView;
@@ -2200,9 +2165,6 @@
     }
   }
 
-  if (window.speechSynthesis) {
-    window.speechSynthesis.addEventListener('voiceschanged', refreshVoices);
-  }
   document.addEventListener('DOMContentLoaded', () => {
     init().catch(error => {
       console.error(error);
