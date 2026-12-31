@@ -1,7 +1,7 @@
 (function () {
   'use strict';
 
-  const APP_VERSION = '2.0.0';
+  const APP_VERSION = '2.0.1';
   const SCHEMA_VERSION = 1;
   const DB_NAME = 'englishStudioDB';
   const DB_VERSION = 1;
@@ -1402,7 +1402,7 @@
             <h3>离线与更新</h3>
             <p>${escapeHTML(swStatus)}</p>
             <div class="voice-status ${waitingWorker ? 'bad' : 'ok'}">
-              ${waitingWorker ? '<strong>发现新版本，等待更新</strong><br>先导出备份，再点击下方按钮应用更新。IndexedDB 学习记录不会被清理。' : '<strong>当前程序版本 2.0.0</strong><br>Service Worker 只清理旧程序与旧音频缓存，不操作学习数据库。'}
+              ${waitingWorker ? '<strong>发现新版本，等待更新</strong><br>先导出备份，再点击下方按钮应用更新。IndexedDB 学习记录不会被清理。' : '<strong>当前程序版本 2.0.1</strong><br>Service Worker 只清理旧程序与旧音频缓存，不操作学习数据库。'}
             </div>
             <div class="button-row">
               <button class="btn btn-secondary" type="button" data-action="check-update">检查更新</button>
@@ -1798,8 +1798,15 @@
     }
     if (action === 'audio-test') {
       try {
-        await playAudioFiles([audioPathFor('L1-U1-01')], state.settings.defaultRate);
-        showToast('测试音频播放完成。再开启飞机模式重复一次。', 'success');
+        const preferred = [
+          audioPathFor('L3-U1-01'),
+          ...audioManifest.files.filter(path => path.endsWith('-full.mp3')),
+          ...audioManifest.files
+        ];
+        const testPath = preferred.find(path => audioManifest.files.includes(path));
+        if (!testPath) throw new Error('音频清单为空，云端音频包还没有生成。');
+        await playAudioFiles([testPath], state.settings.defaultRate);
+        showToast(`测试音频播放完成：${testPath.split('/').pop()}。再开启飞机模式重复一次。`, 'success');
       } catch (error) { showToast(error.message, 'error'); }
       return;
     }
