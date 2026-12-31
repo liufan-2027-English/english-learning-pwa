@@ -1686,6 +1686,106 @@ html[data-theme="dark"] .btn-secondary {
   padding: 22px;
 }
 
+body.focus-mode .side-nav {
+  display: none;
+}
+
+body.focus-mode {
+  padding-bottom: 0;
+}
+
+body.focus-mode .app-layout {
+  width: min(760px, calc(100% - 24px));
+  grid-template-columns: 1fr;
+  margin-bottom: 20px;
+}
+
+.study-focus-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin-bottom: 12px;
+  color: var(--muted);
+}
+
+.study-focus-card {
+  min-height: 520px;
+  display: grid;
+  align-content: start;
+  gap: 18px;
+}
+
+.study-reveal-area {
+  display: grid;
+  justify-items: center;
+  gap: 12px;
+  margin-top: 8px;
+  text-align: center;
+}
+
+.study-reveal-area p {
+  margin: 0;
+  color: var(--muted);
+}
+
+.study-answer-reveal {
+  padding: 18px;
+  border-radius: 16px;
+  background: var(--primary-soft);
+  text-align: center;
+}
+
+.study-answer-reveal h3 {
+  margin: 6px 0 0;
+  font-size: 24px;
+}
+
+.study-mastery-grid {
+  display: grid;
+  grid-template-columns: repeat(4, 1fr);
+  gap: 8px;
+}
+
+.study-mastery-grid button {
+  padding: 12px 5px;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  background: var(--surface);
+  cursor: pointer;
+}
+
+.study-mastery-grid button:nth-child(1) { border-color: #d49393; }
+.study-mastery-grid button:nth-child(2) { border-color: #d6b275; }
+.study-mastery-grid button:nth-child(3) { border-color: #8cbfa8; }
+.study-mastery-grid button:nth-child(4) { border-color: #65a586; }
+
+.study-mastery-grid small {
+  display: block;
+  margin-top: 3px;
+  color: var(--muted);
+}
+
+.more-practice-toggle {
+  min-height: 42px;
+  border: 0;
+  color: var(--primary);
+  background: transparent;
+  cursor: pointer;
+  font-weight: 700;
+}
+
+.study-more-drawer {
+  display: grid;
+  gap: 14px;
+  padding-top: 14px;
+  border-top: 1px solid var(--line);
+}
+
+.study-notes-inner {
+  display: grid;
+  gap: 9px;
+}
+
 .study-card-top,
 .toolbar {
   display: flex;
@@ -1700,6 +1800,15 @@ html[data-theme="dark"] .btn-secondary {
   font-size: clamp(23px, 4vw, 34px);
   line-height: 1.5;
   text-align: center;
+  cursor: pointer;
+}
+
+.sentence-play-hint {
+  display: block;
+  margin-top: 10px;
+  color: var(--muted);
+  font-family: "Microsoft YaHei UI", "PingFang SC", sans-serif;
+  font-size: 12px;
 }
 
 .word-token {
@@ -2133,6 +2242,47 @@ html[data-theme="dark"] .btn-secondary {
   font-size: 12px;
 }
 
+.home-number-grid {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 10px;
+}
+
+.home-number {
+  display: grid;
+  justify-items: center;
+  padding: 18px 10px;
+}
+
+.home-number strong {
+  font-size: clamp(28px, 6vw, 42px);
+  color: var(--primary);
+}
+
+.home-number span {
+  color: var(--muted);
+  font-size: 12px;
+}
+
+.home-continue-card {
+  display: grid;
+  justify-items: center;
+  margin-top: 16px;
+  padding: 28px 20px;
+  text-align: center;
+}
+
+.home-continue-card h3 {
+  margin: 4px 0;
+  font-size: 24px;
+}
+
+.home-continue-card p {
+  margin: 8px 0 18px;
+  color: var(--muted);
+  font-family: Georgia, "Times New Roman", serif;
+}
+
 @media (max-width: 980px) {
   .app-layout {
     grid-template-columns: 1fr;
@@ -2344,6 +2494,14 @@ html[data-theme="dark"] .btn-secondary {
 
   .study-card {
     padding: 17px 13px;
+  }
+
+  .study-mastery-grid {
+    grid-template-columns: repeat(2, 1fr);
+  }
+
+  .study-focus-card {
+    min-height: 470px;
   }
 
   .study-main-sentence {
