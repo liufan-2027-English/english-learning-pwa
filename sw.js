@@ -3,7 +3,7 @@
  */
 'use strict';
 
-const CACHE_NAME = 'english-studio-shell-v2.1.1';
+const CACHE_NAME = 'english-studio-shell-v2.2.0';
 // AUDIO_CACHE_REVISION: 云端生成音频后由工作流更新，用于触发新的离线安装。
 const AUDIO_CACHE_REVISION = 'pending';
 const APP_SHELL = [
@@ -11,6 +11,7 @@ const APP_SHELL = [
   './index.html',
   './styles.css',
   './data.js',
+  './daily-sentences.js',
   './app.js',
   './audio-manifest.js',
   './manifest.webmanifest',
