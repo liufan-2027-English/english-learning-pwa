@@ -1,7 +1,7 @@
 (function () {
   'use strict';
 
-  const APP_VERSION = '2.1.0';
+  const APP_VERSION = '2.1.1';
   const SCHEMA_VERSION = 1;
   const DB_NAME = 'englishStudioDB';
   const DB_VERSION = 1;
@@ -1302,6 +1302,7 @@
     const level = getLevel(item.level);
     const modeLabel = session.mode === 'placement' ? '分级测试' : session.mode === 'review' ? '到期复习' : `${level.name} · 第 ${getUnit(session.unitId).number} 单元`;
     const showChunkText = session.phase === 'shadow';
+    const displayMode = session.displayMode || 'both';
     const chunkButtons = item.chunks.map((chunk, index) => `<button class="chunk-button" type="button" data-action="play-chunk" data-chunk="${index}">${showChunkText ? escapeHTML(chunk) : `第 ${index + 1} 块`}</button>`).join('');
 
     let stageHTML = '';
@@ -1340,7 +1341,6 @@
           </div>` : ''}`;
     } else if (session.phase === 'dictation') {
       const result = session.dictationResult;
-      const displayMode = session.displayMode || 'both';
       stageHTML = `
         <div class="listen-stage">
           <span class="listen-badge">第 2 步 · 听写整块</span>
@@ -2460,6 +2460,20 @@
       assert(state.unitProgress['L1-U1'] && state.unitProgress['L1-U1'].passed, '单元未标记为通过');
       assert(state.sessions.length >= 1, '未写入 session');
       return `准确率 ${state.unitProgress['L1-U1'].bestAccuracy}% · ${unit.items.length} 项`;
+    });
+
+    await record('听写正确后进入跟读与复述不会报错', async () => {
+      startSession('L1-U1', 'unit');
+      const item = currentSessionItem();
+      activeSession.phase = 'shadow';
+      activeSession.revealed = true;
+      activeSession.displayMode = 'both';
+      activeSession.dictationInput = item.en;
+      activeSession.dictationResult = analyzeDictation(item.en, item.en);
+      const html = renderExercise();
+      assert(html.includes('第 3 步 · 跟读与复述'), '没有进入跟读页面');
+      assert(html.includes('中英'), '显示模式按钮缺失');
+      return `${item.id} · 跟读页正常`;
     });
 
     await record('分级测试按逐级表现推荐等级', async () => {
