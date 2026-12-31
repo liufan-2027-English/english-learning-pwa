@@ -1,7 +1,7 @@
 (function () {
   'use strict';
 
-  const APP_VERSION = '2.0.1';
+  const APP_VERSION = '2.1.0';
   const SCHEMA_VERSION = 1;
   const DB_NAME = 'englishStudioDB';
   const DB_VERSION = 1;
@@ -16,6 +16,9 @@
   let activeSession = null;
   let activeLevel = 'L1';
   let errorFilter = 'all';
+  let activeSentenceIndex = 0;
+  let activeSentenceReviewId = '';
+  let planExpanded = false;
   let deferredInstallPrompt = null;
   let waitingWorker = null;
   let pendingImportState = null;
@@ -118,7 +121,9 @@
       errors: {},
       sessions: [],
       reviewHistory: [],
-      dailyAssignments: {}
+      dailyAssignments: {},
+      sentenceDays: {},
+      sentenceErrors: {}
     };
   }
 
@@ -136,6 +141,8 @@
     merged.taskDays = raw.taskDays && typeof raw.taskDays === 'object' ? raw.taskDays : {};
     merged.errors = raw.errors && typeof raw.errors === 'object' ? raw.errors : {};
     merged.dailyAssignments = raw.dailyAssignments && typeof raw.dailyAssignments === 'object' ? raw.dailyAssignments : {};
+    merged.sentenceDays = raw.sentenceDays && typeof raw.sentenceDays === 'object' ? raw.sentenceDays : {};
+    merged.sentenceErrors = raw.sentenceErrors && typeof raw.sentenceErrors === 'object' ? raw.sentenceErrors : {};
     merged.sessions = Array.isArray(raw.sessions) ? raw.sessions : [];
     merged.reviewHistory = Array.isArray(raw.reviewHistory) ? raw.reviewHistory : [];
     merged.currentLevel = LEVEL_ORDER.includes(raw.currentLevel) ? raw.currentLevel : 'L1';
@@ -321,14 +328,14 @@
   function tasksForMode(mode) {
     const common = {
       prep: [
-      { id: 'prep-audio', title: '确认预合成音频包', desc: '云端音频包生成后，播放测试音频并完成一次离线验收。', minutes: 15, action: 'settings' },
+      { id: 'prep-audio', title: '检查声音与离线使用', desc: '播放一段测试声音，并确认断网后仍能正常学习。', minutes: 15, action: 'settings' },
         { id: 'prep-placement', title: '完成短分级测试', desc: '从 L1–L3 各抽取少量条目，确定听力起点。', minutes: 20, action: 'listening' }
       ],
       rest: [],
       ramp: [
         { id: 'ramp-vocab', title: '不背单词到期复习', desc: '只看英忆中，三秒规则；先暂停新增词。', minutes: 45 },
         { id: 'ramp-listening', title: '分级听力启动', desc: '完成一次当前级别短练；句子先逐块听，不追长材料。', minutes: 30, action: 'listening' },
-        { id: 'ramp-grammar', title: '短句纠错与仿写', desc: '完成 6 个中译英短句，标出主谓一致和时态错误。', minutes: 20 },
+        { id: 'ramp-grammar', title: '今日五句中译英', desc: '先独立翻译，再对照参考句并重做没把握的句子。', minutes: 20, action: 'sentences' },
         { id: 'ramp-record', title: '记录问题', desc: '写下今天最没听清的三个词块或一个语法问题。', minutes: 10 }
       ],
       reduced: [
@@ -341,7 +348,7 @@
         { id: 'winter-word-sound', title: '单词声音识别', desc: '从今天的词中挑 10 个，听音辨义并回写。', minutes: 15, action: 'listening' },
         { id: 'winter-listening', title: '分级听力训练', desc: '当前级别逐块听、选择、听写、跟读并复述。', minutes: 60, action: 'listening' },
         { id: 'winter-recall', title: '前一天句子复述', desc: '关闭字幕听昨天的 3–5 个句块并口头复述。', minutes: 15 },
-        { id: 'winter-grammar', title: '语法与中译英短句', desc: '一个语法点＋6–8 句翻译＋改写。', minutes: 45 },
+        { id: 'winter-grammar', title: '今日五句中译英', desc: '先独立翻译，再对照参考句，没把握的句子进入错题。', minutes: 45, action: 'sentences' },
         { id: 'winter-reading', title: '精读与拆句', desc: '找谓语、主干和连接关系，仿写三个句型。', minutes: 45 },
         { id: 'winter-output', title: '写作或口语输出', desc: '独立写作或录音复述；不得先用 AI 代写。', minutes: 60 },
         { id: 'winter-feedback', title: 'AI 批改与重写', desc: '只记录错误类型，完成第二遍重写或重录。', minutes: 45 },
@@ -351,12 +358,12 @@
         { id: 'wintersun-test', title: '本周短测', desc: '只测本周内容：听辨、听写和三个句型，不做整套无关题。', minutes: 60, action: 'listening' },
         { id: 'wintersun-correct', title: '错题回收与重练', desc: '重做本周错题，把仍然遗漏的词块写回主动词块本。', minutes: 45, action: 'errors' },
         { id: 'wintersun-writing', title: '重写一段输出', desc: '从本周作文中选一段重写，重点修正已标出的语法错误。', minutes: 30 },
-        { id: 'wintersun-report', title: '导出备份与周报', desc: '复制周报给 AI，并导出 JSON；然后结束本周。', minutes: 15, action: 'records' }
+        { id: 'wintersun-report', title: '保存记录与周报', desc: '复制本周报告，并保存一份学习记录；然后结束本周。', minutes: 15, action: 'records' }
       ],
       term_weekday: [
         { id: 'termwd-vocab', title: '词汇到期复习', desc: '三秒规则复习 25 分钟。', minutes: 25 },
         { id: 'termwd-input', title: '听力或阅读输入', desc: '按当天安排完成一项短输入训练。', minutes: 35, action: 'listening' },
-        { id: 'termwd-output', title: '句子或输出训练', desc: '五句中译英，或一次 60 秒录音复述。', minutes: 30 }
+        { id: 'termwd-output', title: '今日五句中译英', desc: '完成五句翻译，对照参考句并重做不熟的句子。', minutes: 30, action: 'sentences' }
       ],
       term_weekend: [
         { id: 'termwe-vocab', title: '本周词汇与词块回收', desc: '回看本周错题与搭配，做一次主动回忆。', minutes: 45 },
@@ -390,8 +397,145 @@
       .sort((a, b) => (a.nextDue || '').localeCompare(b.nextDue || ''));
   }
 
-  function getErrorCount() {
-    return Object.keys(state.errors).length;
+  function stableTextNumber(text) {
+    let value = 0;
+    for (let index = 0; index < text.length; index += 1) {
+      value = ((value * 31) + text.charCodeAt(index)) >>> 0;
+    }
+    return value;
+  }
+
+  function sentencePool() {
+    const preferredLevel = getLevelIndex(state.currentLevel) >= getLevelIndex('L3') ? state.currentLevel : 'L3';
+    const level = getLevel(preferredLevel) || getLevel('L3');
+    const items = level ? level.units.flatMap(unit => unit.items).filter(item => item.kind === 'sentence') : [];
+    return items.length ? items : allLevels().flatMap(itemLevel => itemLevel.units.flatMap(unit => unit.items)).filter(item => item.kind === 'sentence');
+  }
+
+  function ensureSentencePlan(key) {
+    const pool = sentencePool();
+    const existing = state.sentenceDays[key];
+    if (existing && Array.isArray(existing.ids) && existing.ids.length && existing.ids.every(id => getItem(id))) {
+      if (!existing.items || typeof existing.items !== 'object') existing.items = {};
+      if (!existing.reviews || typeof existing.reviews !== 'object') existing.reviews = {};
+      return existing;
+    }
+    const count = Math.min(5, pool.length);
+    const start = pool.length ? stableTextNumber(key) % pool.length : 0;
+    const ids = [];
+    for (let offset = 0; offset < count; offset += 1) ids.push(pool[(start + offset * 7) % pool.length].id);
+    state.sentenceDays[key] = { ids, items: {}, reviews: {}, startedAt: '', completedAt: '' };
+    queueSave();
+    return state.sentenceDays[key];
+  }
+
+  function getSentenceRecord(itemId, key = dateKey()) {
+    const plan = ensureSentencePlan(key);
+    const bucket = plan.ids.includes(itemId) ? plan.items : plan.reviews;
+    if (!bucket[itemId]) {
+      bucket[itemId] = {
+        draft: '', lastAttempt: '', attempts: 0, submittedAt: '', referenceShown: false,
+        selfRating: '', updatedAt: ''
+      };
+    }
+    return bucket[itemId];
+  }
+
+  function sentencePlanProgress(key = dateKey()) {
+    const plan = ensureSentencePlan(key);
+    const done = plan.ids.filter(id => {
+      const record = plan.items[id];
+      return record && record.selfRating === 'clear';
+    }).length;
+    return { done, total: plan.ids.length, percent: plan.ids.length ? Math.round(done / plan.ids.length * 100) : 100 };
+  }
+
+  function sentenceStatusLabel(rating) {
+    return { clear: '已掌握', fuzzy: '还不太会', unclear: '没写出来' }[rating] || '待完成';
+  }
+
+  function getSentenceErrors(key = dateKey()) {
+    return Object.values(state.sentenceErrors)
+      .filter(error => error.nextDue && error.nextDue <= key)
+      .sort((a, b) => (a.nextDue || '').localeCompare(b.nextDue || ''));
+  }
+
+  function getCombinedDueErrors(key = dateKey()) {
+    return getDueErrors(key).length + getSentenceErrors(key).length;
+  }
+
+  function getCombinedErrorCount() {
+    return Object.keys(state.errors).length + Object.keys(state.sentenceErrors).length;
+  }
+
+  function addOrUpdateSentenceError(item, rating, record) {
+    const today = dateKey();
+    const type = rating === 'unclear' ? 'sentence_unclear' : 'sentence_fuzzy';
+    const existing = state.sentenceErrors[item.id];
+    if (existing) {
+      existing.errorTypes = [type];
+      existing.wrongAnswer = record.lastAttempt || existing.wrongAnswer || '';
+      existing.misses = (existing.misses || 0) + 1;
+      existing.lastSeen = new Date().toISOString();
+      existing.nextDue = addDays(today, 1);
+      existing.intervalStage = 0;
+      existing.status = 'due';
+      return;
+    }
+    state.sentenceErrors[item.id] = {
+      id: item.id,
+      source: 'sentence',
+      itemId: item.id,
+      level: item.level,
+      unitId: item.unitId,
+      en: item.en,
+      zh: item.zh,
+      errorTypes: [type],
+      wrongAnswer: record.lastAttempt || '',
+      replays: 0,
+      misses: 1,
+      firstSeen: new Date().toISOString(),
+      lastSeen: new Date().toISOString(),
+      nextDue: addDays(today, 1),
+      intervalStage: 0,
+      status: 'due'
+    };
+  }
+
+  function promoteSentenceReview(item) {
+    const error = state.sentenceErrors[item.id];
+    if (!error) return;
+    const today = dateKey();
+    error.intervalStage = Math.min((error.intervalStage || 0) + 1, REVIEW_STEPS.length);
+    const days = REVIEW_STEPS[Math.min(error.intervalStage, REVIEW_STEPS.length - 1)];
+    error.nextDue = addDays(today, days);
+    error.status = 'reviewing';
+    error.lastCorrect = new Date().toISOString();
+    state.reviewHistory.push({ date: today, source: 'sentence', itemId: item.id, result: 'correct', nextDue: error.nextDue });
+  }
+
+  function finishSentenceTaskIfComplete(key = dateKey()) {
+    const plan = ensureSentencePlan(key);
+    const progress = sentencePlanProgress(key);
+    if (!progress.total || progress.done < progress.total || plan.completedAt) return false;
+    const now = new Date().toISOString();
+    plan.completedAt = now;
+    const mode = getModeForDate(key);
+    const task = tasksForMode(mode).find(candidate => candidate.action === 'sentences');
+    if (task) {
+      const day = getTaskDay(key);
+      const existing = day.tasks[task.id];
+      if (!existing || !existing.done) {
+        const start = plan.startedAt ? new Date(plan.startedAt).getTime() : NaN;
+        const elapsed = Number.isFinite(start) ? Math.max(1, Math.round((Date.now() - start) / 60000)) : task.minutes;
+        day.tasks[task.id] = {
+          done: true,
+          actualMinutes: existing && Number(existing.actualMinutes) > 0 ? Number(existing.actualMinutes) : Math.min(task.minutes * 2, elapsed),
+          completedAt: now
+        };
+      }
+    }
+    return true;
   }
 
   function getLevelProgress(levelId) {
@@ -552,7 +696,8 @@
   function errorTypeLabel(type) {
     const labels = {
       meaning_misheard: '听音辨义错误', missed_completely: '完全没听出', dictation_error: '听写错误',
-      omission: '漏词', spelling_error: '拼写错误', retell_fuzzy: '复述不熟', retell_unfamiliar: '复述不会'
+      omission: '漏词', spelling_error: '拼写错误', retell_fuzzy: '复述不熟', retell_unfamiliar: '复述不会',
+      sentence_fuzzy: '句子还不太会', sentence_unclear: '句子没写出来'
     };
     return labels[type] || type;
   }
@@ -613,8 +758,8 @@
         else resolve();
       };
       audio.addEventListener('ended', () => complete(null), { once: true });
-      audio.addEventListener('error', () => complete(new Error(`音频文件缺失或无法播放：${path}`)), { once: true });
-      audio.play().catch(() => complete(new Error(`音频播放失败：${path}`)));
+      audio.addEventListener('error', () => complete(new Error('这条声音暂时无法播放，请稍后再试。')), { once: true });
+      audio.play().catch(() => complete(new Error('这条声音暂时无法播放，请稍后再试。')));
     });
   }
 
@@ -666,6 +811,8 @@
 
   function setView(view) {
     cancelSpeech();
+    if (view === 'sentences') prepareSentenceView();
+    else activeSentenceReviewId = '';
     activeView = view;
     $$('.nav-button').forEach(button => {
       const active = button.dataset.view === view;
@@ -683,6 +830,7 @@
     let html = '';
     if (activeView === 'today') html = renderToday();
     else if (activeView === 'listening') html = renderListening();
+    else if (activeView === 'sentences') html = renderSentences();
     else if (activeView === 'errors') html = renderErrors();
     else if (activeView === 'records') html = renderRecords();
     else html = renderSettings();
@@ -716,31 +864,49 @@
     return Object.values(day.tasks).reduce((sum, item) => sum + (Number(item.actualMinutes) || 0), 0);
   }
 
+  function renderTaskItems(key, tasks) {
+    const day = getTaskDay(key);
+    return tasks.map(task => {
+      const record = day.tasks[task.id] || { done: false, actualMinutes: task.minutes };
+      const actionButton = task.action
+        ? `<button class="task-action" type="button" data-action="open-task" data-target="${escapeHTML(task.action)}">进入</button>`
+        : '';
+      return `
+        <li class="task-item ${record.done ? 'done' : ''}">
+          <button class="task-check ${record.done ? 'checked' : ''}" type="button" data-action="toggle-task" data-date="${key}" data-task="${task.id}" aria-label="${record.done ? '标记为未完成' : '标记为完成'}"></button>
+          <div class="task-main">
+            <p class="task-title">${escapeHTML(task.title)}</p>
+            <p class="task-meta">${escapeHTML(task.desc)}${actionButton ? ` ${actionButton}` : ''}</p>
+          </div>
+          <label class="task-meta">
+            <span class="sr-only">实际分钟数</span>
+            <input class="number-input task-minute-input" style="width:72px;min-height:34px;padding:5px 7px" type="number" min="0" max="600" value="${Number(record.actualMinutes) || task.minutes}" data-minutes-input data-date="${key}" data-task="${task.id}"> 分
+          </label>
+        </li>`;
+    }).join('');
+  }
+
   function renderTaskList(key, mode) {
     const tasks = tasksForMode(mode);
     if (!tasks.length) return '';
-    const day = getTaskDay(key);
-    return `
-      <ul class="task-list">
-        ${tasks.map(task => {
-          const record = day.tasks[task.id] || { done: false, actualMinutes: task.minutes };
-          const actionButton = task.action
-            ? `<button class="task-action" type="button" data-action="open-task" data-target="${escapeHTML(task.action)}">进入</button>`
-            : '';
-          return `
-            <li class="task-item ${record.done ? 'done' : ''}">
-              <button class="task-check ${record.done ? 'checked' : ''}" type="button" data-action="toggle-task" data-date="${key}" data-task="${task.id}" aria-label="${record.done ? '标记为未完成' : '标记为完成'}"></button>
-              <div class="task-main">
-                <p class="task-title">${escapeHTML(task.title)}</p>
-                <p class="task-meta">${escapeHTML(task.desc)}${actionButton ? ` ${actionButton}` : ''}</p>
-              </div>
-              <label class="task-meta">
-                <span class="sr-only">实际分钟数</span>
-                <input class="number-input task-minute-input" style="width:72px;min-height:34px;padding:5px 7px" type="number" min="0" max="600" value="${Number(record.actualMinutes) || task.minutes}" data-minutes-input data-date="${key}" data-task="${task.id}"> 分
-              </label>
-            </li>`;
-        }).join('')}
-      </ul>`;
+    return `<ul class="task-list">${renderTaskItems(key, tasks)}</ul>`;
+  }
+
+  function priorityTasksForMode(mode, tasks) {
+    const preferred = {
+      prep: ['prep-audio', 'prep-placement'],
+      ramp: ['ramp-grammar', 'ramp-listening', 'ramp-vocab'],
+      reduced: ['reduced-listening', 'reduced-vocab', 'reduced-log'],
+      winter: ['winter-grammar', 'winter-listening', 'winter-output'],
+      winter_sunday: ['wintersun-correct', 'wintersun-test', 'wintersun-writing'],
+      term_weekday: ['termwd-output', 'termwd-input', 'termwd-vocab'],
+      term_weekend: ['termwe-writing', 'termwe-listening', 'termwe-vocab']
+    }[mode] || [];
+    const chosen = preferred.map(id => tasks.find(task => task.id === id)).filter(Boolean);
+    tasks.forEach(task => {
+      if (chosen.length < 3 && !chosen.some(candidate => candidate.id === task.id)) chosen.push(task);
+    });
+    return chosen.slice(0, 3);
   }
 
   function renderToday() {
@@ -751,21 +917,39 @@
     const completion = plannedTaskCompletion(today, mode);
     const plannedMinutes = tasks.reduce((sum, task) => sum + task.minutes, 0);
     const actualMinutes = totalActualMinutes(today);
-    const dueErrors = getDueErrors(today);
-    const assignment = mode !== 'rest' ? ensureDailyAssignment(today) : '';
-    const assignedUnit = assignment ? getUnit(assignment) : null;
-    const placementText = state.placement.done
-      ? `已分级：${state.placement.suggestedLevel} · ${state.placement.score}%`
-      : '尚未完成分级测试';
+    const dueListening = getDueErrors(today).length;
+    const dueSentences = getSentenceErrors(today).length;
+    const dueErrors = dueListening + dueSentences;
+    const priorities = mode === 'rest' ? [] : priorityTasksForMode(mode, tasks);
+    const priorityIds = new Set(priorities.map(task => task.id));
+    const remainingTasks = tasks.filter(task => !priorityIds.has(task.id));
+    const sentenceProgress = mode === 'rest' ? { done: 0, total: 0 } : sentencePlanProgress(today);
+    const priorityDone = priorities.filter(task => {
+      const record = getTaskDay(today).tasks[task.id];
+      return record && record.done;
+    }).length;
     const lastExport = state.settings.lastExportAt;
     const exportAge = lastExport ? Math.floor((dateFromKey(today) - new Date(lastExport)) / 86400000) : 99;
+    const nextPriority = priorities.find(task => {
+      const record = getTaskDay(today).tasks[task.id];
+      return task.action && !(record && record.done);
+    });
+    const actionLabels = { sentences: '开始今日五句', listening: '开始听力', settings: '检查课程', errors: '复习错题', records: '查看记录' };
     let primaryButton = '';
-    if (mode === 'prep') primaryButton = '<button class="btn btn-secondary" type="button" data-action="open-task" data-target="settings">语音检查</button>';
-    else if (mode !== 'rest') primaryButton = '<button class="btn btn-secondary" type="button" data-action="open-task" data-target="listening">开始今日听力</button>';
+    if (mode !== 'rest') {
+      const target = nextPriority ? nextPriority.action : (dueErrors ? 'errors' : 'listening');
+      const label = nextPriority ? actionLabels[nextPriority.action] || '进入下一项' : (dueErrors ? '复习到期内容' : '开始今日听力');
+      primaryButton = `<button class="btn btn-secondary" type="button" data-action="open-task" data-target="${target}">${label}</button>`;
+    }
 
     const backupNotice = exportAge >= 7 && completedStudyDays().length + state.sessions.length > 0
-      ? `<div class="notice"><span>↻</span><div><strong>本周备份提醒</strong>记录只保存在当前浏览器，建议导出一次 JSON 并复制周报到 AI 复盘。</div><button class="btn btn-small btn-soft" type="button" data-action="backup-json">导出备份</button></div>`
+      ? `<div class="notice"><span>↻</span><div><strong>本周记录提醒</strong>学习进度只保存在这台设备上。建议每周复制一次报告，并保存一份学习记录，方便复盘或更换设备时恢复。</div><button class="btn btn-small btn-soft" type="button" data-action="backup-json">保存记录</button></div>`
       : '';
+    const dueNotice = mode !== 'rest' && dueErrors ? `
+      <div class="notice due-notice"><span>↻</span><div><strong>有 ${dueErrors} 条到期内容</strong>先回收以前没掌握的听力和句子，再继续新内容。</div><div class="button-row">
+        ${dueListening ? '<button class="btn btn-small btn-secondary" type="button" data-action="start-due-review">复习听力</button>' : ''}
+        ${dueSentences ? '<button class="btn btn-small btn-soft" type="button" data-action="open-task" data-target="sentences">重做句子</button>' : ''}
+      </div></div>` : '';
 
     return `
       <div class="view">
@@ -775,14 +959,14 @@
           <div class="hero-top">
             <div>
               <p class="hero-date">${escapeHTML(formatDateZh(today))}</p>
-              <h3 class="hero-title">${mode === 'rest' ? '休息也是计划的一部分' : `${tasks.length} 项任务 · 计划 ${plannedMinutes} 分钟`}</h3>
-              <p class="hero-note">${mode === 'rest' ? '今天无需补做昨天的内容。关掉学习软件，明天再继续。' : '每项只记录真实完成的分钟数。做不完时先完成标有“进入”的核心任务。'}</p>
+              <h3 class="hero-title">${mode === 'rest' ? '休息也是计划的一部分' : `今天先完成这 ${priorities.length} 件事`}</h3>
+              <p class="hero-note">${mode === 'rest' ? '今天无需补做昨天的内容，明天再继续。' : `共 ${tasks.length} 项 · 计划 ${plannedMinutes} 分钟。其余任务收在下方，先把今天最重要的做完。`}</p>
             </div>
             <span class="hero-badge">${escapeHTML(meta.label)}</span>
           </div>
           <div class="hero-stats">
             <div class="hero-progress-wrap">
-              <div class="progress-label"><span>任务完成</span><strong>${completion.done}/${completion.total}</strong></div>
+              <div class="progress-label"><span>全部任务</span><strong>${completion.done}/${completion.total}</strong></div>
               <div class="progress-track"><div class="progress-fill" style="width:${completion.percent}%"></div></div>
             </div>
             <div>${primaryButton}</div>
@@ -795,29 +979,148 @@
             <strong>${escapeHTML(meta.title)}</strong>
             <p>休息日不会降低连续学习统计，也不需要清空学习记录。</p>
           </section>` : `
+          ${dueNotice}
           <div class="section dashboard-grid">
-            <section class="card card-body">
-              <h3 class="section-heading">今日清单</h3>
-              ${renderTaskList(today, mode)}
-            </section>
+            <div class="priority-column">
+              <section class="card priority-card">
+                <div class="priority-head">
+                  <div><p class="eyebrow">今日优先</p><h3>先把这三件事做好</h3></div>
+                  <span class="tag">${priorityDone}/${priorities.length} 已完成</span>
+                </div>
+                <ul class="task-list">${renderTaskItems(today, priorities)}</ul>
+              </section>
+              ${remainingTasks.length ? `
+                <section class="card plan-details">
+                  <button class="plan-toggle" type="button" data-action="toggle-plan" aria-expanded="${planExpanded ? 'true' : 'false'}">
+                    <span><strong>其他 ${remainingTasks.length} 项任务</strong><small>完成优先项后，再按当天状态选择</small></span><span aria-hidden="true">${planExpanded ? '收起' : '展开'}</span>
+                  </button>
+                  ${planExpanded ? `<div class="plan-details-body"><ul class="task-list">${renderTaskItems(today, remainingTasks)}</ul></div>` : ''}
+                </section>` : ''}
+            </div>
             <aside class="quick-stack">
               <section class="card quick-card">
-                <h3>当前听力</h3>
-                <p>${assignedUnit ? `${escapeHTML(getLevel(assignedUnit.level).name)} · 第 ${assignedUnit.number} 单元《${escapeHTML(assignedUnit.title)}》` : escapeHTML(placementText)}</p>
-                <button class="btn btn-wide" type="button" data-action="open-task" data-target="listening">${state.placement.done ? '进入当前单元' : '先完成分级测试'}</button>
-              </section>
-              <section class="card quick-card">
-                <h3>今日回收</h3>
-                <div class="stat-row"><span class="stat-label">到期错题</span><span class="stat-number">${dueErrors.length}</span></div>
+                <h3>今日进度</h3>
+                <div class="stat-row"><span class="stat-label">优先任务</span><span class="stat-number">${priorityDone}<small>/${priorities.length}</small></span></div>
+                <div class="stat-row"><span class="stat-label">今日五句</span><span class="stat-number">${sentenceProgress.done}<small>/${sentenceProgress.total}</small></span></div>
+                <div class="stat-row"><span class="stat-label">到期内容</span><span class="stat-number">${dueErrors}</span></div>
                 <div class="stat-row"><span class="stat-label">实际学习</span><span class="stat-number">${actualMinutes}<small> 分钟</small></span></div>
-                <div class="stat-row"><span class="stat-label">当前等级</span><span class="stat-number">${state.currentLevel}</span></div>
                 <div class="button-row" style="margin-top:12px">
-                  <button class="btn btn-small btn-soft" type="button" data-action="open-task" data-target="errors">看错题</button>
+                  <button class="btn btn-small btn-soft" type="button" data-action="open-task" data-target="errors">打开错题</button>
                   <button class="btn btn-small btn-secondary" type="button" data-action="open-task" data-target="records">周报</button>
                 </div>
               </section>
             </aside>
           </div>`}
+      </div>`;
+  }
+
+  function currentSentenceItem() {
+    if (activeSentenceReviewId) return getItem(activeSentenceReviewId);
+    const plan = ensureSentencePlan(dateKey());
+    const itemId = plan.ids[activeSentenceIndex];
+    return itemId ? getItem(itemId) : null;
+  }
+
+  function firstPendingSentenceIndex(plan) {
+    const index = plan.ids.findIndex(id => {
+      const record = plan.items[id];
+      return !(record && record.selfRating === 'clear');
+    });
+    return index >= 0 ? index : plan.ids.length;
+  }
+
+  function prepareSentenceView() {
+    if (activeSentenceReviewId) return;
+    const plan = ensureSentencePlan(dateKey());
+    activeSentenceIndex = firstPendingSentenceIndex(plan);
+  }
+
+  function renderSentenceCompletion(plan) {
+    const completed = plan.ids.filter(id => {
+      const record = plan.items[id];
+      return record && record.selfRating === 'clear';
+    }).length;
+    return `
+      <section class="card sentence-complete">
+        <span class="empty-icon">✓</span>
+        <h3>今天的五句完成了</h3>
+        <p>已经完成 ${completed} / ${plan.ids.length} 句。写得不熟的句子已经放进错题，之后还会再出现。</p>
+        <div class="button-row" style="justify-content:center">
+          <button class="btn" type="button" data-action="open-task" data-target="errors">查看错题</button>
+          <button class="btn btn-secondary" type="button" data-action="open-task" data-target="today">回到今日学习</button>
+        </div>
+      </section>`;
+  }
+
+  function renderSentences() {
+    const today = dateKey();
+    const plan = ensureSentencePlan(today);
+    const reviewing = Boolean(activeSentenceReviewId);
+    const item = currentSentenceItem();
+    const progress = sentencePlanProgress(today);
+    if (!reviewing && (!item || progress.done >= progress.total)) {
+      return `
+        <div class="view">
+          ${pageHeader('Five Sentences · 今日五句', '每天五句，把想法写成英文', '先独立翻译，再对照参考句。写得不熟的句子会进入统一错题，之后重做。')}
+          ${renderSentenceCompletion(plan)}
+        </div>`;
+    }
+    if (!item) {
+      return `
+        <div class="view">
+          ${pageHeader('Five Sentences · 今日五句', '这句话暂时找不到', '请返回今日学习，稍后再试。')}
+          <button class="btn" type="button" data-action="open-task" data-target="today">回到今日学习</button>
+        </div>`;
+    }
+    const record = getSentenceRecord(item.id, today);
+    const referenceShown = Boolean(record.referenceShown);
+    const prompt = `
+      <div class="sentence-prompt-wrap">
+        <p class="eyebrow">中文原句</p>
+        <h3 class="sentence-prompt">${escapeHTML(item.zh)}</h3>
+      </div>`;
+    let body = '';
+    if (!referenceShown) {
+      body = `
+        ${prompt}
+        ${record.selfRating === 'fuzzy' || record.selfRating === 'unclear' ? `<div class="notice sentence-retry-note"><span>↻</span><div><strong>这句已经进入错题</strong>参考句先收起来，凭刚才的印象重新写一遍。</div></div>` : ''}
+        <form class="sentence-form" data-form="sentence">
+          <label class="field-label" for="sentenceDraft">你的翻译
+            <textarea class="text-area sentence-input" id="sentenceDraft" data-sentence-input placeholder="先不看英文，写出完整句子" autocomplete="off" autocapitalize="sentences">${escapeHTML(record.draft || '')}</textarea>
+          </label>
+          <div class="button-row">
+            <button class="btn" type="submit">核对参考句</button>
+            <button class="btn btn-secondary" type="button" data-action="show-sentence-reference">直接看参考句</button>
+          </div>
+        </form>`;
+    } else {
+      body = `
+        ${prompt}
+        <div class="sentence-compare">
+          <section><p class="eyebrow">我的翻译</p><p class="my-translation">${record.lastAttempt ? escapeHTML(record.lastAttempt) : '<span class="muted-copy">这次没有填写</span>'}</p></section>
+          <section class="reference-sentence"><p class="eyebrow">参考句</p><p>${escapeHTML(item.en)}</p></section>
+        </div>
+        <p class="sentence-compare-note">重点比较主谓、时态、连接词和固定搭配。意思相近的写法也可能正确，以你能解释清楚的表达为准。</p>
+        <div class="self-check-grid sentence-rating">
+          <button class="self-check" type="button" data-action="rate-sentence" data-rating="clear">✓ 基本正确<br><small>下一句</small></button>
+          <button class="self-check" type="button" data-action="rate-sentence" data-rating="fuzzy">◐ 还不太会<br><small>放进错题并重写</small></button>
+          <button class="self-check" type="button" data-action="rate-sentence" data-rating="unclear">× 没写出来<br><small>放进错题并重写</small></button>
+        </div>`;
+    }
+    const position = reviewing ? '错题重做' : `第 ${Math.min(activeSentenceIndex + 1, plan.ids.length)} / ${plan.ids.length} 句`;
+    return `
+      <div class="view">
+        ${pageHeader(reviewing ? 'Sentence Review · 错题重做' : 'Five Sentences · 今日五句', reviewing ? '把没掌握的句子再写一遍' : '每天五句，把想法写成英文', reviewing ? '重新翻译后对照参考句，再按真实情况标记。' : '先独立翻译，再对照参考句。写得不熟的句子会进入统一错题。', reviewing ? '<button class="btn btn-small btn-secondary" type="button" data-action="exit-sentence-review">返回错题</button>' : '')}
+        <section class="card sentence-shell">
+          <div class="exercise-top">
+            <div class="exercise-progress">
+              <div class="progress-label" style="color:var(--muted)"><span>${position}</span><strong>${reviewing ? sentenceStatusLabel(record.selfRating) : `${progress.done}/${progress.total}`}</strong></div>
+              <div class="progress-track"><div class="progress-fill" style="width:${reviewing ? (referenceShown ? 70 : 35) : progress.percent}%"></div></div>
+            </div>
+            <span class="tag">${escapeHTML(item.level)} · 第 ${escapeHTML(getUnit(item.unitId) ? getUnit(item.unitId).number : 1)} 单元</span>
+          </div>
+          <div class="exercise-body sentence-body">${body}</div>
+        </section>
       </div>`;
   }
 
@@ -857,7 +1160,7 @@
           <div>
             <p class="eyebrow">起始定位</p>
             <h3 class="section-heading">先做一次短分级，不靠感觉猜起点</h3>
-            <p class="section-description">共 12 项：L1、L2、L3 各 3 项，只听辨中文，不做长句听写。完成后系统给出起始等级。</p>
+            <p class="section-description">共 12 项：L1、L2、L3 各 3 项，只听辨中文，不做长句听写。完成后会给出起始等级。</p>
           </div>
           <button class="btn" type="button" data-action="start-placement">开始分级测试</button>
         </div>
@@ -865,7 +1168,7 @@
 
     return `
       <div class="view">
-        ${pageHeader('Listening Lab · 听力实验室', '固定难度，逐块重建', '每一条都使用预合成年轻女声 MP3：先听辨，再听写，最后跟读和复述。听不清就停在短块，不盲目重复整句。')}
+        ${pageHeader('Listening Lab · 听力实验室', '固定难度，逐块重建', '每一项都支持重复播放、逐块听、听写和跟读复述。听不清就停在短块，不盲目重复整句。')}
         ${placementPanel}
         ${dueErrors.length ? `<div class="notice"><span>↻</span><div><strong>有 ${dueErrors.length} 条到期错题</strong>复习优先于新单元，避免只学新的、不回收旧的。</div><button class="btn btn-small btn-soft" type="button" data-action="start-due-review">开始到期复习</button></div>` : ''}
         <div class="level-tabs">
@@ -1113,7 +1416,7 @@
     const dictCorrect = session.results.filter(result => result.dictationCorrect).length;
     const choiceCorrect = session.results.filter(result => result.choiceCorrect).length;
     let title = '本轮完成';
-    let message = '结果已保存到本地，错题会按日期再次出现。';
+    let message = '本轮结果已保存，错题会按日期再次出现。';
     if (session.mode === 'placement') {
       const suggested = state.placement.suggestedLevel || state.currentLevel;
       title = `建议从 ${suggested} 开始`;
@@ -1147,43 +1450,57 @@
 
   function renderErrors() {
     const today = dateKey();
-    const all = Object.values(state.errors).sort((a, b) => (b.lastSeen || '').localeCompare(a.lastSeen || ''));
+    const listening = Object.values(state.errors).map(error => Object.assign({}, error, { source: error.source || 'listening' }));
+    const sentences = Object.values(state.sentenceErrors).map(error => Object.assign({}, error, { source: 'sentence' }));
+    const all = [...listening, ...sentences].sort((a, b) => (b.lastSeen || '').localeCompare(a.lastSeen || ''));
     const due = all.filter(error => error.nextDue && error.nextDue <= today);
-    const weak = all.filter(error => (error.errorTypes || []).some(type => type.startsWith('retell_')));
+    const dueListening = listening.filter(error => error.nextDue && error.nextDue <= today);
+    const dueSentences = sentences.filter(error => error.nextDue && error.nextDue <= today);
     let list = all;
     if (errorFilter === 'due') list = due;
-    if (errorFilter === 'weak') list = weak;
-    const cards = list.map(error => `
-      <article class="card error-card">
-        <div>
-          <p class="error-en">${escapeHTML(error.en)}</p>
-          <p class="error-zh">${escapeHTML(error.zh)}</p>
-          <p class="error-detail">${error.wrongAnswer ? `上次答案：${escapeHTML(error.wrongAnswer)} · ` : ''}重播最多 ${error.replays || 0} 次 · 累计遗漏 ${error.misses || 0} 次 · 下次复习 ${escapeHTML(error.nextDue || '—')}</p>
-          <div class="tag-row">
-            <span class="tag">${escapeHTML(error.level)} · ${escapeHTML(error.unitId)}</span>
-            ${(error.errorTypes || []).map(type => `<span class="tag danger">${escapeHTML(errorTypeLabel(type))}</span>`).join('')}
-            ${error.nextDue && error.nextDue <= today ? '<span class="tag danger">今日到期</span>' : '<span class="tag">已排期</span>'}
+    if (errorFilter === 'listening') list = listening;
+    if (errorFilter === 'sentences') list = sentences;
+    const cards = list.map(error => {
+      const isSentence = error.source === 'sentence';
+      const detail = isSentence
+        ? `${error.wrongAnswer ? `上次翻译：${escapeHTML(error.wrongAnswer)} · ` : ''}累计重做标记 ${error.misses || 0} 次 · 下次复习 ${escapeHTML(error.nextDue || '—')}`
+        : `${error.wrongAnswer ? `上次答案：${escapeHTML(error.wrongAnswer)} · ` : ''}重播最多 ${error.replays || 0} 次 · 累计遗漏 ${error.misses || 0} 次 · 下次复习 ${escapeHTML(error.nextDue || '—')}`;
+      const actions = isSentence
+        ? `<button class="btn btn-small btn-secondary" type="button" data-action="review-sentence" data-item="${escapeHTML(error.itemId)}">重做这句</button>`
+        : `<button class="btn btn-small btn-soft" type="button" data-action="play-error" data-item="${escapeHTML(error.itemId)}">听一次</button><button class="btn btn-small btn-secondary" type="button" data-action="review-single" data-item="${escapeHTML(error.itemId)}">现在复习</button>`;
+      return `
+        <article class="card error-card ${isSentence ? 'sentence-error-card' : ''}">
+          <div>
+            <p class="error-en">${escapeHTML(error.en)}</p>
+            <p class="error-zh">${escapeHTML(error.zh)}</p>
+            <p class="error-detail">${detail}</p>
+            <div class="tag-row">
+              <span class="tag">${isSentence ? '中译英' : '听力'} · ${escapeHTML(error.level)} · 第 ${escapeHTML(getUnit(error.unitId) ? getUnit(error.unitId).number : 1)} 单元</span>
+              ${(error.errorTypes || []).map(type => `<span class="tag danger">${escapeHTML(errorTypeLabel(type))}</span>`).join('')}
+              ${error.nextDue && error.nextDue <= today ? '<span class="tag danger">今日到期</span>' : '<span class="tag">已排期</span>'}
+            </div>
           </div>
-        </div>
-        <div class="button-row">
-          <button class="btn btn-small btn-soft" type="button" data-action="play-error" data-item="${escapeHTML(error.itemId)}">听一次</button>
-          <button class="btn btn-small btn-secondary" type="button" data-action="review-single" data-item="${escapeHTML(error.itemId)}">现在复习</button>
-        </div>
-      </article>`).join('');
+          <div class="button-row">${actions}</div>
+        </article>`;
+    }).join('');
+    const dueActions = `
+      ${dueListening.length ? '<button class="btn btn-small btn-secondary" type="button" data-action="start-due-review">复习听力</button>' : ''}
+      ${dueSentences.length ? '<button class="btn btn-small btn-soft" type="button" data-action="review-sentence" data-item="' + escapeHTML(dueSentences[0].itemId) + '">重做句子</button>' : ''}`;
 
     return `
       <div class="view">
-        ${pageHeader('Error Notebook · 错题与词块', '把每次没听出留下痕迹', '错误不是收藏品。每条内容按 1、3、7、14、30 天自动排期；先重做，再看 AI 周报。', `<button class="btn btn-secondary" type="button" data-action="export-errors">复制错题包</button>`)}
-        ${due.length ? `<div class="notice"><span>↻</span><div><strong>${due.length} 条已到期</strong>先完成到期复习，再进入新单元。</div><button class="btn btn-small btn-soft" type="button" data-action="start-due-review">开始复习</button></div>` : '<div class="notice success"><span>✓</span><div><strong>今天没有到期错题</strong>新的错误仍会自动进入间隔复习。</div></div>'}
+        ${pageHeader('Review Center · 错题中心', '听力错误和句子问题放在一起', '没听清的内容和中译英里没把握的句子都会按日期再次出现。先重做，再查看记录。', `<button class="btn btn-secondary" type="button" data-action="export-errors">复制错题包</button>`)}
+        ${due.length ? `<div class="notice"><span>↻</span><div><strong>${due.length} 条已到期</strong>听力 ${dueListening.length} 条 · 句子 ${dueSentences.length} 条</div><div class="button-row">${dueActions}</div></div>` : '<div class="notice success"><span>✓</span><div><strong>今天没有到期内容</strong>新的听力错误和句子问题仍会自动排进复习。</div></div>'}
         <div class="toolbar">
           <div class="segmented" role="tablist" aria-label="错题筛选">
             <button class="${errorFilter === 'all' ? 'active' : ''}" type="button" data-action="filter-errors" data-filter="all">全部 ${all.length}</button>
             <button class="${errorFilter === 'due' ? 'active' : ''}" type="button" data-action="filter-errors" data-filter="due">今日到期 ${due.length}</button>
-            <button class="${errorFilter === 'weak' ? 'active' : ''}" type="button" data-action="filter-errors" data-filter="weak">复述不熟 ${weak.length}</button>
+            <button class="${errorFilter === 'listening' ? 'active' : ''}" type="button" data-action="filter-errors" data-filter="listening">听力 ${listening.length}</button>
+            <button class="${errorFilter === 'sentences' ? 'active' : ''}" type="button" data-action="filter-errors" data-filter="sentences">句子 ${sentences.length}</button>
           </div>
           <span class="section-description">总计 ${all.length} 条</span>
         </div>
-        ${cards ? `<div class="error-list">${cards}</div>` : `<section class="card empty-state"><span class="empty-icon">✓</span><strong>${all.length ? '这个筛选下暂无内容' : '错题本还是空的'}</strong><p>进入“听力实验室”完成当前级别，错误会自动收集到这里。</p><button class="btn btn-soft" type="button" style="margin-top:12px" data-action="open-task" data-target="listening">去练听力</button></section>`}
+        ${cards ? `<div class="error-list">${cards}</div>` : `<section class="card empty-state"><span class="empty-icon">✓</span><strong>${all.length ? '这个筛选下暂无内容' : '错题中心还是空的'}</strong><p>完成听力练习或每日五句后，没掌握的内容会自动收集到这里。</p><button class="btn btn-soft" type="button" style="margin-top:12px" data-action="open-task" data-target="sentences">去做今日五句</button></section>`}
       </div>`;
   }
 
@@ -1251,27 +1568,56 @@
       lines.push(`- ${session.date}｜${session.mode}｜${session.unitId || session.level || ''}｜准确率 ${session.accuracy}%｜完成 ${session.total} 项`);
     });
     lines.push('');
-    lines.push('## 当前错题与词块');
-    const errors = Object.values(state.errors).sort((a, b) => (b.lastSeen || '').localeCompare(a.lastSeen || ''));
-    if (!errors.length) lines.push('- 暂无错题。');
-    errors.slice(0, 30).forEach((error, index) => {
+    lines.push('## 每日五句');
+    recentDateKeys(days).forEach(key => {
+      const plan = state.sentenceDays[key];
+      if (!plan || !Array.isArray(plan.ids)) return;
+      const done = plan.ids.filter(id => plan.items && plan.items[id] && plan.items[id].selfRating === 'clear').length;
+      lines.push(`- ${key}：完成 ${done}/${plan.ids.length} 句`);
+      plan.ids.forEach(id => {
+        const record = plan.items && plan.items[id];
+        if (!record || (!record.attempts && !record.selfRating)) return;
+        const item = getItem(id);
+        if (!item) return;
+        lines.push(`  - 中文：${item.zh}`);
+        lines.push(`    参考句：${item.en}`);
+        if (record.lastAttempt) lines.push(`    我的翻译：${record.lastAttempt}`);
+        lines.push(`    状态：${sentenceStatusLabel(record.selfRating)}；尝试 ${record.attempts || 0} 次`);
+      });
+    });
+    if (!recentDateKeys(days).some(key => state.sentenceDays[key])) lines.push('- 本周没有保存的句子练习。');
+    lines.push('');
+    lines.push('## 当前错题与句子问题');
+    const listeningErrors = Object.values(state.errors).sort((a, b) => (b.lastSeen || '').localeCompare(a.lastSeen || ''));
+    const sentenceErrors = Object.values(state.sentenceErrors).sort((a, b) => (b.lastSeen || '').localeCompare(a.lastSeen || ''));
+    if (!listeningErrors.length && !sentenceErrors.length) lines.push('- 暂无错题。');
+    listeningErrors.slice(0, 30).forEach((error, index) => {
       lines.push(`${index + 1}. [${error.level} / ${error.unitId}] ${error.en}＝${error.zh}`);
       lines.push(`   - 错误类型：${(error.errorTypes || []).map(errorTypeLabel).join('、')}`);
       lines.push(`   - 我的答案：${error.wrongAnswer || '无记录'}；漏听/错误次数：${error.misses || 0}；单次最多重播：${error.replays || 0}`);
       lines.push(`   - 下次复习：${error.nextDue || '未排期'}`);
     });
+    sentenceErrors.slice(0, 30).forEach((error, index) => {
+      lines.push(`${listeningErrors.length + index + 1}. [中译英 / ${error.level}] ${error.zh}`);
+      lines.push(`   - 参考句：${error.en}`);
+      lines.push(`   - 我的翻译：${error.wrongAnswer || '无记录'}`);
+      lines.push(`   - 问题类型：${(error.errorTypes || []).map(errorTypeLabel).join('、')}；标记次数：${error.misses || 0}`);
+      lines.push(`   - 下次复习：${error.nextDue || '未排期'}`);
+    });
     lines.push('');
     lines.push('## 请 AI 重点帮我');
-    lines.push('1. 按共同错误类型归类，不要只逐条翻译。');
-    lines.push('2. 判断是词音、词块、语速、拼写还是记忆提取问题。');
+    lines.push('1. 把听力问题和句子问题分开，再按共同原因归类，不要只逐条翻译。');
+    lines.push('2. 听力判断词音、词块、语速和拼写；句子重点检查主谓、时态、连接词和表达是否自然。');
     lines.push('3. 给出下一周仍可执行的最小调整，并检查任务量是否超载。');
     return lines.join('\n');
   }
 
   function generateErrorPack() {
     const errors = Object.values(state.errors).sort((a, b) => (b.lastSeen || '').localeCompare(a.lastSeen || ''));
-    if (!errors.length) return '# 英语错题包\n\n目前没有错题。';
-    const lines = ['# 英语错题包（发给 AI）', '', `导出日期：${dateKey()}`, ''];
+    const sentenceErrors = Object.values(state.sentenceErrors).sort((a, b) => (b.lastSeen || '').localeCompare(a.lastSeen || ''));
+    if (!errors.length && !sentenceErrors.length) return '# 英语错题包\n\n目前没有错题。';
+    const lines = ['# 英语错题包（发给 AI）', '', `导出日期：${dateKey()}`, '', '## 听力错误与词块', ''];
+    if (!errors.length) lines.push('- 暂无听力错题。', '');
     errors.forEach(error => {
       lines.push(`## ${error.en}`);
       lines.push(`- 中文：${error.zh}`);
@@ -1282,12 +1628,28 @@
       lines.push('- 请解释：为什么没听出或写错；然后给 2 个更短练习。');
       lines.push('');
     });
+    lines.push('## 中译英句子问题', '');
+    if (!sentenceErrors.length) lines.push('- 暂无句子问题。', '');
+    sentenceErrors.forEach(error => {
+      lines.push(`### ${error.zh}`);
+      lines.push(`- 参考句：${error.en}`);
+      lines.push(`- 我的翻译：${error.wrongAnswer || '无'}`);
+      lines.push(`- 等级与单元：${error.level} / ${error.unitId}`);
+      lines.push(`- 问题类型：${(error.errorTypes || []).map(errorTypeLabel).join('、')}`);
+      lines.push(`- 标记次数：${error.misses || 0}`);
+      lines.push('- 请检查主谓、时态、连接和搭配，并给出一个更短的改句。');
+      lines.push('');
+    });
     return lines.join('\n');
   }
 
   function renderRecords() {
     const studyDays = completedStudyDays();
     const sessions = state.sessions;
+    const todaySentencePlan = state.sentenceDays[dateKey()];
+    const todaySentenceDone = todaySentencePlan && Array.isArray(todaySentencePlan.ids)
+      ? todaySentencePlan.ids.filter(id => todaySentencePlan.items && todaySentencePlan.items[id] && todaySentencePlan.items[id].selfRating === 'clear').length
+      : 0;
     const totalAttempts = sessions.reduce((sum, item) => sum + (Number(item.total) || 0), 0);
     const weightedCorrect = sessions.reduce((sum, item) => sum + (Number(item.correct) || 0), 0);
     const listeningAccuracy = totalAttempts ? Math.round(weightedCorrect / totalAttempts * 100) : 0;
@@ -1331,13 +1693,14 @@
               <h3>本周报告</h3>
               <p>报告包含任务完成、真实用时、听力准确率和所有重点错题，复制后直接发到 Codex 对话。</p>
               <button class="btn btn-wide" type="button" data-action="copy-weekly-report">复制给 AI</button>
-              <button class="btn btn-wide btn-secondary" type="button" style="margin-top:8px" data-action="backup-json">导出 JSON 备份</button>
+              <button class="btn btn-wide btn-secondary" type="button" style="margin-top:8px" data-action="backup-json">保存学习记录</button>
             </section>
             <section class="card quick-card">
               <h3>错题总览</h3>
-              <div class="stat-row"><span class="stat-label">词块总数</span><span class="stat-number">${getErrorCount()}</span></div>
-              <div class="stat-row"><span class="stat-label">今日到期</span><span class="stat-number">${getDueErrors().length}</span></div>
-              <button class="btn btn-soft btn-wide" type="button" style="margin-top:10px" data-action="open-task" data-target="errors">打开错题本</button>
+              <div class="stat-row"><span class="stat-label">今天完成的句子</span><span class="stat-number">${todaySentenceDone}<small>/${todaySentencePlan && todaySentencePlan.ids ? todaySentencePlan.ids.length : 5}</small></span></div>
+              <div class="stat-row"><span class="stat-label">错题总数</span><span class="stat-number">${getCombinedErrorCount()}</span></div>
+              <div class="stat-row"><span class="stat-label">今日到期</span><span class="stat-number">${getCombinedDueErrors()}</span></div>
+              <button class="btn btn-soft btn-wide" type="button" style="margin-top:10px" data-action="open-task" data-target="errors">打开错题中心</button>
             </section>
           </aside>
         </div>
@@ -1347,32 +1710,32 @@
   function renderSettings() {
     const audioReady = Array.isArray(audioManifest.files) && audioManifest.files.length > 0;
     const audioStatus = audioReady
-      ? `<div class="voice-status ok"><strong>预合成音频包已就绪</strong><br>${audioManifest.files.length} 个 MP3 · 修订 ${escapeHTML(audioManifest.revision || 'unknown')} · 固定年轻女声，不再调用手机 TTS。</div>`
-      : '<div class="voice-status bad"><strong>音频文件尚未生成</strong><br>云端音频生成任务完成后，本站会更新离线缓存。不要把浏览器 TTS 作为后备方案。</div>';
-    const swStatus = 'serviceWorker' in navigator
-      ? (window.isSecureContext ? '支持离线缓存（HTTPS 或 localhost）' : '当前地址不能注册离线缓存；请使用 GitHub Pages 的 HTTPS 地址')
-      : '当前浏览器不支持 Service Worker';
+      ? '<div class="voice-status ok"><strong>课程声音已准备好</strong><br>全部课程声音都可以在断网时继续播放。</div>'
+      : '<div class="voice-status bad"><strong>课程声音还没有准备好</strong><br>请联网打开一次；准备完成后再来测试。</div>';
+    const offlineStatus = 'serviceWorker' in navigator
+      ? (window.isSecureContext ? '离线学习已可用。' : '请从手机上的常用入口打开，才能离线学习。')
+      : '这台设备暂时不能离线使用，请从手机上的常用入口打开。';
     const offlineConfirmed = state.settings.offlineVoiceConfirmed;
 
     return `
       <div class="view">
-        ${pageHeader('Settings · 设置与数据', '预合成音频、离线与进度保护', '网站播放随站缓存的 MP3，不再依赖 vivo、安卓或浏览器的英语 TTS。代码更新和 IndexedDB 学习记录分开保存。')}
-        ${!offlineConfirmed ? '<div class="notice"><span>!</span><div><strong>音频离线验收还没完成</strong>音频包生成并安装后，先联网播放一次；再开启飞行模式重新打开应用并播放下面的测试音频。确认有声后再勾选。</div></div>' : '<div class="notice success"><span>✓</span><div><strong>已确认离线音频播放</strong>请继续使用同一个 GitHub Pages 地址，避免本地进度彼此隔离。</div></div>'}
+        ${pageHeader('Settings · 设置与数据', '声音、日程与学习记录', '调整播放和学习安排，也可以保存或恢复自己的学习记录。')}
+        ${!offlineConfirmed ? '<div class="notice"><span>!</span><div><strong>离线学习还未确认</strong>先联网打开一次课程并播放声音，再断网重新打开听听是否正常。确认后，记下这次检查结果。</div></div>' : '<div class="notice success"><span>✓</span><div><strong>离线学习已确认</strong>以后继续从同一个入口打开，断网时也能播放声音并查看学习进度。</div></div>'}
         <div class="settings-grid">
           <section class="card setting-group">
-            <h3>预合成音频与播放</h3>
-            <p>音频由 GitHub Actions 使用年轻神经女声提前生成。单词、整句和句子内部短语各自对应独立 MP3，手机只负责普通音频播放。</p>
+            <h3>声音与播放</h3>
+            <p>课程声音支持逐词块、逐句重复和变速播放，可以按自己的节奏练习。</p>
             ${audioStatus}
             <div class="button-row">
               <button class="btn btn-soft" type="button" data-action="audio-test">播放音频测试</button>
-              <button class="btn btn-secondary" type="button" data-action="audio-refresh">刷新音频清单</button>
+              <button class="btn btn-secondary" type="button" data-action="audio-refresh">检查课程声音</button>
             </div>
             <label class="field-label">默认语速
               <select class="select-input" data-setting="defaultRate">
                 ${[0.65, 0.75, 0.8, 0.9, 1, 1.1, 1.15].map(rate => `<option value="${rate}" ${Math.abs(Number(state.settings.defaultRate) - rate) < 0.01 ? 'selected' : ''}>${rate}×</option>`).join('')}
               </select>
             </label>
-            <button class="btn ${offlineConfirmed ? 'btn-secondary' : ''}" type="button" data-action="confirm-offline-audio">${offlineConfirmed ? '重新记录离线音频验收' : '我已用飞机模式确认离线音频有声'}</button>
+            <button class="btn ${offlineConfirmed ? 'btn-secondary' : ''}" type="button" data-action="confirm-offline-audio">${offlineConfirmed ? '重新记录断网播放测试' : '我已断网确认能够播放'}</button>
           </section>
 
           <section class="card setting-group">
@@ -1388,21 +1751,21 @@
           </section>
 
           <section class="card setting-group">
-            <h3>本地数据与备份</h3>
-            <p>当前存储：${escapeHTML(storageMode)}。每天首次打开保存自动快照，最多保留最近 10 份。</p>
+            <h3>学习记录与备份</h3>
+            <p>打卡、用时、进度和错题会保存在当前设备。每天还会自动保存一份备用记录，最近保留 10 份。</p>
             <div class="button-row">
-              <button class="btn" type="button" data-action="backup-json">导出 JSON 备份</button>
-              <button class="btn btn-secondary" type="button" data-action="import-json">导入 JSON</button>
+              <button class="btn" type="button" data-action="backup-json">保存学习记录</button>
+              <button class="btn btn-secondary" type="button" data-action="import-json">恢复学习记录</button>
             </div>
             <input id="importFile" class="sr-only" type="file" accept="application/json,.json" data-import-file>
-            <p>JSON 包含打卡、真实用时、单元进度、错题和设置，不包含账号或密码。</p>
+            <p>保存内容包括打卡、实际用时、单元进度、错题和设置，不包含账号或密码。</p>
           </section>
 
           <section class="card setting-group">
-            <h3>离线与更新</h3>
-            <p>${escapeHTML(swStatus)}</p>
+            <h3>离线使用与更新</h3>
+            <p>${escapeHTML(offlineStatus)}</p>
             <div class="voice-status ${waitingWorker ? 'bad' : 'ok'}">
-              ${waitingWorker ? '<strong>发现新版本，等待更新</strong><br>先导出备份，再点击下方按钮应用更新。IndexedDB 学习记录不会被清理。' : '<strong>当前程序版本 2.0.1</strong><br>Service Worker 只清理旧程序与旧音频缓存，不操作学习数据库。'}
+              ${waitingWorker ? '<strong>发现新版本</strong><br>先保存学习记录，再更新。现有进度会保留。' : `<strong>当前版本 ${APP_VERSION}</strong><br>更新后仍会保留现有学习记录。`}
             </div>
             <div class="button-row">
               <button class="btn btn-secondary" type="button" data-action="check-update">检查更新</button>
@@ -1492,6 +1855,102 @@
     activeSession.selectedOption = optionIndex;
     recordChoice(item, correct, selected, activeSession.replays);
     render();
+  }
+
+  function updateSentenceDraft(value) {
+    const item = currentSentenceItem();
+    if (!item) return;
+    const record = getSentenceRecord(item.id);
+    record.draft = value;
+    record.updatedAt = new Date().toISOString();
+    queueSave();
+  }
+
+  function submitSentence(event) {
+    event.preventDefault();
+    const item = currentSentenceItem();
+    if (!item) return;
+    const input = $('#sentenceDraft');
+    const answer = input ? input.value.trim() : '';
+    if (!answer) {
+      showToast('先写下你的翻译，再核对参考句。', 'error');
+      if (input) input.focus();
+      return;
+    }
+    const today = dateKey();
+    const plan = ensureSentencePlan(today);
+    const record = getSentenceRecord(item.id, today);
+    if (!plan.startedAt) plan.startedAt = new Date().toISOString();
+    record.draft = answer;
+    record.lastAttempt = answer;
+    record.attempts = (Number(record.attempts) || 0) + 1;
+    record.referenceShown = true;
+    record.selfRating = '';
+    record.submittedAt = new Date().toISOString();
+    record.updatedAt = record.submittedAt;
+    queueSave();
+    render();
+  }
+
+  function revealSentenceReference() {
+    const item = currentSentenceItem();
+    if (!item) return;
+    const input = $('#sentenceDraft');
+    const answer = input ? input.value.trim() : '';
+    const today = dateKey();
+    const plan = ensureSentencePlan(today);
+    const record = getSentenceRecord(item.id, today);
+    if (!plan.startedAt) plan.startedAt = new Date().toISOString();
+    record.draft = answer;
+    record.lastAttempt = answer;
+    record.attempts = (Number(record.attempts) || 0) + 1;
+    record.referenceShown = true;
+    record.selfRating = '';
+    record.submittedAt = new Date().toISOString();
+    record.updatedAt = record.submittedAt;
+    queueSave();
+    render();
+  }
+
+  function rateSentence(rating) {
+    const item = currentSentenceItem();
+    if (!item) return;
+    const today = dateKey();
+    const plan = ensureSentencePlan(today);
+    const record = getSentenceRecord(item.id, today);
+    const reviewing = Boolean(activeSentenceReviewId);
+    record.selfRating = rating;
+    record.updatedAt = new Date().toISOString();
+    if (rating === 'clear') {
+      promoteSentenceReview(item);
+      record.referenceShown = true;
+      record.draft = '';
+      if (reviewing) {
+        activeSentenceReviewId = '';
+        queueSave();
+        setView('errors');
+        showToast('这句已重做通过，下次复习日期已经更新。', 'success');
+        return;
+      }
+      const completed = finishSentenceTaskIfComplete(today);
+      const nextIndex = plan.ids.findIndex((id, index) => {
+        if (index <= activeSentenceIndex) return false;
+        const candidate = plan.items[id];
+        return !(candidate && candidate.selfRating === 'clear');
+      });
+      activeSentenceIndex = nextIndex >= 0 ? nextIndex : plan.ids.length;
+      queueSave();
+      render();
+      if (completed) showToast('今日五句完成，对应的句子任务也已经记下。', 'success');
+      return;
+    }
+    addOrUpdateSentenceError(item, rating, record);
+    record.draft = '';
+    record.referenceShown = false;
+    queueSave();
+    render();
+    showToast(reviewing ? '这句还需要继续重做。' : '这句已经放进错题，请重新写一遍。', 'success');
+    setTimeout(() => $('#sentenceDraft') && $('#sentenceDraft').focus(), 0);
   }
 
   function submitDictation(event) {
@@ -1663,7 +2122,7 @@
       }
       showToast(successMessage || '已复制到剪贴板。', 'success');
     } catch (error) {
-      openModal('复制失败', `<p>浏览器没有允许自动复制。下面是完整文本，请长按或手动复制：</p><textarea class="text-area" style="min-height:320px">${escapeHTML(text)}</textarea>`, '<button class="btn" type="button" data-action="close-modal">关闭</button>');
+      openModal('复制失败', `<p>这次未能自动复制。下面是完整文本，请长按或手动复制：</p><textarea class="text-area" style="min-height:320px">${escapeHTML(text)}</textarea>`, '<button class="btn" type="button" data-action="close-modal">关闭</button>');
     }
   }
 
@@ -1688,7 +2147,7 @@
       state
     }, null, 2);
     downloadBlob(`英语学习台-备份-${dateKey()}.json`, payload);
-    showToast('JSON 备份已导出。', 'success');
+    showToast('学习记录已保存。', 'success');
     render();
   }
 
@@ -1701,11 +2160,11 @@
         const imported = parsed.state || parsed;
         const candidate = migrateState(imported);
         pendingImportState = candidate;
-        openModal('确认导入备份', `
-          <p>导入后将用备份中的记录替换当前浏览器中的学习数据。</p>
-          <div class="notice"><span>!</span><div>当前记录会先自动导出一次备份，再执行导入，避免误操作。</div></div>
-          <p>备份创建时间：${escapeHTML(candidate.createdAt || '未知')}<br>错题数量：${Object.keys(candidate.errors || {}).length} · 学习日：${Object.keys(candidate.taskDays || {}).length}</p>`,
-          '<button class="btn btn-secondary" type="button" data-action="close-modal">取消</button><button class="btn" type="button" data-action="confirm-import">导出当前备份并导入</button>');
+        openModal('确认恢复学习记录', `
+          <p>恢复后，会用文件中的记录替换当前设备上的学习数据。</p>
+          <div class="notice"><span>!</span><div>恢复前会先自动保存当前记录，避免误操作。</div></div>
+          <p>文件保存时间：${escapeHTML(candidate.createdAt || '未知')}<br>错题数量：${Object.keys(candidate.errors || {}).length} · 学习日：${Object.keys(candidate.taskDays || {}).length}</p>`,
+          '<button class="btn btn-secondary" type="button" data-action="close-modal">取消</button><button class="btn" type="button" data-action="confirm-import">保存当前记录并恢复</button>');
       } catch (error) {
         showToast(`导入失败：${error.message}`, 'error');
       }
@@ -1714,7 +2173,7 @@
   }
 
   function confirmClearData() {
-    openModal('清空全部学习数据', '<div class="notice danger"><span>!</span><div><strong>此操作不可撤销</strong>会删除当前浏览器中的打卡、错题、听力记录和设置，但不会关闭已安装的 PWA。</div></div><p>建议先导出 JSON 备份。</p>', '<button class="btn btn-secondary" type="button" data-action="close-modal">取消</button><button class="btn btn-danger" type="button" data-action="confirm-clear">我已备份，清空</button>');
+    openModal('清空全部学习数据', '<div class="notice danger"><span>!</span><div><strong>此操作不可撤销</strong>会删除当前设备上的打卡、错题、听力记录和设置，但不会卸载应用。</div></div><p>建议先保存一份学习记录。</p>', '<button class="btn btn-secondary" type="button" data-action="close-modal">取消</button><button class="btn btn-danger" type="button" data-action="confirm-clear">我已保存，清空</button>');
   }
 
   async function clearAllData() {
@@ -1735,6 +2194,7 @@
     }
     if (action === 'toggle-task') { toggleTask(target.dataset.date, target.dataset.task); return; }
     if (action === 'open-task') { closeModal(); setView(target.dataset.target || 'today'); return; }
+    if (action === 'toggle-plan') { planExpanded = !planExpanded; render(); return; }
     if (action === 'select-level') { activeLevel = target.dataset.level; render(); return; }
     if (action === 'start-placement') { startPlacementSession(); return; }
     if (action === 'start-unit') { startSession(target.dataset.unit, 'unit'); return; }
@@ -1752,6 +2212,19 @@
     if (action === 'set-rate') { if (!activeSession) return; cancelSpeech(); activeSession.rate = Number(target.dataset.rate) || 1; render(); return; }
     if (action === 'set-display') { if (!activeSession) return; activeSession.displayMode = target.dataset.display || 'both'; render(); return; }
     if (action === 'answer-choice') { answerChoice(Number(target.dataset.option)); return; }
+    if (action === 'show-sentence-reference') { revealSentenceReference(); return; }
+    if (action === 'rate-sentence') { rateSentence(target.dataset.rating || 'fuzzy'); return; }
+    if (action === 'review-sentence') {
+      activeSentenceReviewId = target.dataset.item || '';
+      activeSentenceIndex = 0;
+      setView('sentences');
+      return;
+    }
+    if (action === 'exit-sentence-review') {
+      activeSentenceReviewId = '';
+      setView('errors');
+      return;
+    }
     if (action === 'to-dictation') { if (!activeSession) return; activeSession.phase = 'dictation'; render(); setTimeout(() => $('#dictationInput') && $('#dictationInput').focus(), 0); return; }
     if (action === 'reveal-current') { revealCurrentAnswer(); return; }
     if (action === 'to-shadow') { if (!activeSession) return; activeSession.phase = 'shadow'; activeSession.revealed = true; render(); return; }
@@ -1804,23 +2277,23 @@
           ...audioManifest.files
         ];
         const testPath = preferred.find(path => audioManifest.files.includes(path));
-        if (!testPath) throw new Error('音频清单为空，云端音频包还没有生成。');
+        if (!testPath) throw new Error('课程声音还没有准备好，请联网后再试。');
         await playAudioFiles([testPath], state.settings.defaultRate);
-        showToast(`测试音频播放完成：${testPath.split('/').pop()}。再开启飞机模式重复一次。`, 'success');
+        showToast('测试播放完成。请断网后再试一次，确认没有网络也能听到声音。', 'success');
       } catch (error) { showToast(error.message, 'error'); }
       return;
     }
     if (action === 'audio-refresh') {
       audioManifest = normalizeAudioManifest(window.ENGLISH_STUDIO_AUDIO);
       render();
-      showToast(audioManifest.files.length ? `已载入 ${audioManifest.files.length} 个预合成音频。` : '音频包尚未生成。', audioManifest.files.length ? 'success' : 'error');
+      showToast(audioManifest.files.length ? '课程声音已刷新。' : '课程声音还没有准备好，请稍后再试。', audioManifest.files.length ? 'success' : 'error');
       return;
     }
     if (action === 'confirm-offline-audio') {
       state.settings.offlineVoiceConfirmed = true;
       await saveStateNow();
       render();
-      showToast('已记录：飞机模式下仍能播放预合成英语音频。', 'success');
+      showToast('已记录：断网时也能正常播放课程声音。', 'success');
       return;
     }
     if (action === 'check-update') {
@@ -1829,8 +2302,8 @@
         if (registration) await registration.update();
         waitingWorker = registration && registration.waiting ? registration.waiting : null;
         render();
-        showToast(waitingWorker ? '发现新版本，请先备份再更新。' : '当前已经是最新版本。', waitingWorker ? '' : 'success');
-      } else showToast('当前浏览器不支持在线更新检查。', 'error');
+      showToast(waitingWorker ? '发现新版本，请先保存学习记录再更新。' : '当前已经是最新版本。', waitingWorker ? '' : 'success');
+      } else showToast('这台设备暂时无法检查更新。', 'error');
       return;
     }
     if (action === 'apply-update') {
@@ -1848,16 +2321,7 @@
     if (!pill) return;
     const online = navigator.onLine;
     pill.classList.toggle('offline', !online);
-    pill.textContent = online ? '本地保存' : '离线可用';
-  }
-
-  function showWelcomeModal() {
-    openModal('开始使用前，只做三件事', `
-      <div class="task-list">
-        <div class="task-item"><span class="tag">1</span><div class="task-main"><p class="task-title">安装到主屏幕</p><p class="task-meta">通过 GitHub Pages 的 HTTPS 地址首次联网打开，再安装 PWA，之后才能稳定离线使用。</p></div></div>
-        <div class="task-item"><span class="tag">2</span><div class="task-main"><p class="task-title">确认音频包与离线缓存</p><p class="task-meta">等待云端年轻女声 MP3 生成并缓存，再用飞机模式播放测试音频。</p></div></div>
-        <div class="task-item"><span class="tag">3</span><div class="task-main"><p class="task-title">完成短分级与启动任务</p><p class="task-meta">12 月 31 日休息；1 月 1–5 日轻量启动；1 月 6–7 日保底；1 月 8 日进入六小时寒假。</p></div></div>
-      </div>`, '<button class="btn btn-secondary" type="button" data-action="close-modal">先看看</button><button class="btn" type="button" data-action="open-task" data-target="settings">去语音检查</button>');
+    pill.textContent = online ? '自动保存' : '离线可用';
   }
 
   async function registerServiceWorker() {
@@ -1871,7 +2335,7 @@
         installing.addEventListener('statechange', () => {
           if (installing.state === 'installed' && navigator.serviceWorker.controller) {
             waitingWorker = installing;
-            showToast('发现新版本。请先在“设置与数据”导出备份，再应用更新。');
+            showToast('发现新版本。请先在“设置与数据”保存学习记录，再更新。');
             if (activeView === 'settings') render();
           }
         });
@@ -2038,6 +2502,67 @@
       return `下次复习 ${state.errors[item.id].nextDue}`;
     });
 
+    await record('每日五句固定抽取并为句子错题安排复习', async () => {
+      const key = '2027-01-08';
+      const first = ensureSentencePlan(key);
+      const ids = first.ids.slice();
+      assert(ids.length === 5, `句子数量 ${ids.length}`);
+      assert(new Set(ids).size === 5, '当日五句存在重复');
+      const second = ensureSentencePlan(key);
+      assert(second.ids.join(',') === ids.join(','), '重复打开后题目发生变化');
+      const item = getItem(ids[0]);
+      const record = { lastAttempt: 'My answer needs work.' };
+      addOrUpdateSentenceError(item, 'unclear', record);
+      assert(state.sentenceErrors[item.id], '句子问题未进入统一错题');
+      assert(state.sentenceErrors[item.id].nextDue === addDays(dateKey(), 1), '句子问题未排到次日');
+      assert(getSentenceErrors(addDays(dateKey(), 1)).some(error => error.itemId === item.id), '到期句子问题没有出现');
+      promoteSentenceReview(item);
+      assert(state.sentenceErrors[item.id].nextDue === addDays(dateKey(), 3), '句子重做通过后未推进复习');
+      return `${ids.join('、')} · 下次 ${state.sentenceErrors[item.id].nextDue}`;
+    });
+
+    await record('五句全部掌握后完成对应任务并保留已有用时', async () => {
+      const key = '2027-01-08';
+      const plan = ensureSentencePlan(key);
+      plan.ids.forEach(id => {
+        plan.items[id] = Object.assign({}, plan.items[id] || {}, { selfRating: 'clear' });
+      });
+      plan.completedAt = '';
+      const day = getTaskDay(key);
+      day.tasks['winter-grammar'] = { done: false, actualMinutes: 23 };
+      const completed = finishSentenceTaskIfComplete(key);
+      assert(completed, '五句完成后未返回完成状态');
+      assert(day.tasks['winter-grammar'].done, '对应句子任务未标记完成');
+      assert(day.tasks['winter-grammar'].actualMinutes === 23, '已有实际用时被覆盖');
+      return `${plan.ids.length} 句 · 保留 23 分钟`;
+    });
+
+    await record('周报和错题包同时包含句子训练', async () => {
+      const report = generateWeeklyReport(7);
+      const pack = generateErrorPack();
+      assert(report.includes('## 每日五句'), '周报缺少每日五句');
+      assert(report.includes('## 当前错题与句子问题'), '周报缺少句子错题');
+      assert(pack.includes('## 中译英句子问题'), '错题包缺少句子问题');
+      return `周报 ${report.length} 字 · 错题包 ${pack.length} 字`;
+    });
+
+    await record('旧学习记录升级后完整保留', async () => {
+      const legacy = {
+        schemaVersion: 1,
+        taskDays: { '2026-12-30': { tasks: { old: { done: true, actualMinutes: 19 } } } },
+        errors: { 'legacy-item': { itemId: 'legacy-item', misses: 2 } },
+        sessions: [{ id: 'legacy-session', total: 8, correct: 6 }],
+        unitProgress: { 'L1-U1': { passed: true, bestAccuracy: 88 } }
+      };
+      const migrated = migrateState(legacy);
+      assert(migrated.taskDays['2026-12-30'].tasks.old.actualMinutes === 19, '旧任务用时丢失');
+      assert(migrated.errors['legacy-item'].misses === 2, '旧听力错题丢失');
+      assert(migrated.sessions[0].id === 'legacy-session', '旧练习记录丢失');
+      assert(migrated.unitProgress['L1-U1'].passed, '旧单元进度丢失');
+      assert(migrated.sentenceDays && migrated.sentenceErrors, '新字段未补齐');
+      return '任务 / 错题 / 练习 / 单元进度全部保留';
+    });
+
     await record('任务打卡保存真实分钟数', async () => {
       const mode = getModeForDate(dateKey());
       const tasks = tasksForMode(mode);
@@ -2055,8 +2580,9 @@
       if (db) saved = await idbGet('kv', 'appState');
       else saved = JSON.parse(localStorage.getItem(FALLBACK_KEY));
       assert(saved && saved.errors && saved.errors['L1-U1-02'], '重读后错题丢失');
+      assert(saved.sentenceErrors && Object.keys(saved.sentenceErrors).length >= 1, '重读后句子错题丢失');
       assert(saved.sessions && saved.sessions.length >= 1, '重读后练习记录丢失');
-      return `重读 ${Object.keys(saved.errors).length} 条错题 / ${saved.sessions.length} 次练习`;
+      return `重读 ${Object.keys(saved.errors).length} 条听力错题 / ${Object.keys(saved.sentenceErrors).length} 条句子问题 / ${saved.sessions.length} 次练习`;
     });
 
     state = originalState;
@@ -2080,11 +2606,13 @@
     $$('.nav-button').forEach(button => button.addEventListener('click', () => setView(button.dataset.view)));
     $('#viewRoot').addEventListener('submit', event => {
       if (event.target.matches('[data-form="dictation"]')) submitDictation(event);
+      if (event.target.matches('[data-form="sentence"]')) submitSentence(event);
     });
     $('#viewRoot').addEventListener('input', event => {
       const target = event.target;
       if (target.matches('[data-minutes-input]')) updateTaskMinutes(target.dataset.date, target.dataset.task, target.value);
       if (target.id === 'dictationInput' && activeSession) activeSession.dictationInput = target.value;
+      if (target.matches('[data-sentence-input]')) updateSentenceDraft(target.value);
     });
     document.addEventListener('change', event => {
       const target = event.target;
@@ -2142,9 +2670,10 @@
     audioManifest = normalizeAudioManifest(window.ENGLISH_STUDIO_AUDIO);
     bindEvents();
     const requestedView = params.get('view');
-    if (['today', 'listening', 'errors', 'records', 'settings'].includes(requestedView)) activeView = requestedView;
+    if (['today', 'listening', 'sentences', 'errors', 'records', 'settings'].includes(requestedView)) activeView = requestedView;
     else if (window.location.hash === '#listening') activeView = 'listening';
     else if (window.location.hash === '#settings') activeView = 'settings';
+    if (activeView === 'sentences') prepareSentenceView();
     $$('.nav-button').forEach(button => button.classList.toggle('active', button.dataset.view === activeView));
     render();
     await registerServiceWorker();
@@ -2166,9 +2695,6 @@
       startSession(params.get('demo'), 'unit');
     } else if (params.get('nointro') === '1') {
       closeModal();
-    } else if (!sessionStorage.getItem('welcomeSeen')) {
-      sessionStorage.setItem('welcomeSeen', '1');
-      setTimeout(showWelcomeModal, 350);
     }
   }
 
@@ -2176,7 +2702,7 @@
     init().catch(error => {
       console.error(error);
       const root = $('#viewRoot');
-      if (root) root.innerHTML = `<div class="notice danger"><span>!</span><div><strong>学习台启动失败</strong>${escapeHTML(error.message)}。请先导出浏览器站点数据或更换最新版 Chrome/Edge。</div></div>`;
+      if (root) root.innerHTML = '<div class="notice danger"><span>!</span><div><strong>学习台没有正常打开</strong>请关闭后重新进入。如果仍然无法使用，请先保留当前页面，不要清除学习记录。</div></div>';
     });
   });
 
