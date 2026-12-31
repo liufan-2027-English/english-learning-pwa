@@ -1906,6 +1906,22 @@ body.focus-mode .app-layout {
   background: var(--surface);
 }
 
+.speech-playback {
+  display: grid;
+  justify-items: center;
+  gap: 5px;
+  margin-bottom: 10px;
+}
+
+.speech-playback audio {
+  width: 100%;
+  max-width: 360px;
+}
+
+.speech-playback small {
+  color: var(--muted);
+}
+
 .speech-score {
   display: flex;
   align-items: baseline;
