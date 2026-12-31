@@ -1,7 +1,7 @@
 (function () {
   'use strict';
 
-  const APP_VERSION = '3.2.1';
+  const APP_VERSION = '3.2.2';
   const SCHEMA_VERSION = 1;
   const DB_NAME = 'englishStudioDB';
   const DB_VERSION = 1;
@@ -378,12 +378,18 @@
   function wordAudioState(word) {
     const key = wordLookupKey(word);
     const localPath = wordAudioPath(word);
+    const local = lookupVocabulary(word);
     if (localPath && audioManifest.files.includes(localPath)) return { ready: true, path: localPath, source: 'word-pack' };
     const direct = directCourseWord(word);
     if (direct) return { ready: true, path: audioPathFor(direct.id), source: 'course' };
     const cached = state.dictionaryCache[key];
     if (cached && cached.audio) return { ready: true, url: cached.audio, source: 'dictionary' };
-    return { ready: false, path: localPath, source: 'preparing' };
+    const spokenWord = local && local.entry ? local.entry.word : word;
+    return {
+      ready: true,
+      url: 'https://dict.youdao.com/dictvoice?audio=' + encodeURIComponent(spokenWord) + '&type=2',
+      source: 'online-dictionary'
+    };
   }
 
   function wordOccurrences(word) {
@@ -412,13 +418,12 @@
     const annotation = saved || { status: 'seen', note: '', source: 'lookup' };
     const direct = directCourseWord(word);
     const local = lookupVocabulary(word);
-    const audioState = wordAudioState(word);
     const occurrences = wordOccurrences(word).filter(item => item.source === 'course' && item.audioId).slice(0, 3);
     return `
       <div class="word-card">
         <div class="word-card-head">
           <div><h3>${escapeHTML(word)}</h3>${local && !local.exact ? `<p class="word-source">${escapeHTML(word)} → ${escapeHTML(local.entry.word)}</p>` : ''}</div>
-          <button class="btn btn-small ${audioState.ready ? '' : 'btn-secondary'}" type="button" data-action="play-word-audio" data-word="${escapeHTML(word)}" ${audioState.ready ? '' : 'disabled'}>${audioState.ready ? '▶ 听读音' : '读音准备中'}</button>
+          <button class="btn btn-small" type="button" data-action="play-word-audio" data-word="${escapeHTML(word)}">▶ 听读音</button>
         </div>
         ${local ? `<div class="word-primary-meaning wordbook-primary"><span>中文释义</span><strong>${escapeHTML(local.entry.meaning)}</strong></div>` : ''}
         ${direct && !local ? `<div class="word-primary-meaning"><span>课程释义</span><strong>${escapeHTML(direct.zh)}</strong></div>` : ''}
@@ -452,27 +457,62 @@
     if (wordAudioState(word).ready) playWordAudio(word).catch(() => {});
   }
 
-  async function playWordAudio(word, remoteUrl = '') {
-    const state = wordAudioState(word);
-    try {
-      if (!state.ready) throw new Error('读音准备中，暂时不能播放。');
-      if (state.url || remoteUrl) {
-        cancelSpeech();
-        const audio = new Audio((state.url || remoteUrl).startsWith('//') ? 'https:' + (state.url || remoteUrl) : (state.url || remoteUrl));
-        currentAudio = audio;
-        audio.playbackRate = 0.9;
-        try {
-          await audio.play();
-          await new Promise(resolve => audio.addEventListener('ended', resolve, { once: true }));
-        } finally {
-          if (currentAudio === audio) currentAudio = null;
-        }
-        return;
+  function playRemoteAudioUrl(url) {
+    return new Promise(async (resolve, reject) => {
+      cancelSpeech();
+      const normalized = url.startsWith('//') ? 'https:' + url : url;
+      const audio = new Audio(normalized);
+      currentAudio = audio;
+      audio.playbackRate = 0.9;
+      audio.addEventListener('ended', () => {
+        if (currentAudio === audio) currentAudio = null;
+        resolve();
+      }, { once: true });
+      audio.addEventListener('error', () => {
+        if (currentAudio === audio) currentAudio = null;
+        reject(new Error('在线词典读音无法播放。'));
+      }, { once: true });
+      try {
+        await audio.play();
+      } catch (error) {
+        if (currentAudio === audio) currentAudio = null;
+        reject(error);
       }
-      if (state.path) await playAudioFiles([state.path], 0.9, 0);
-    } catch (error) {
-      showToast(error.message || '读音暂时无法播放。', 'error');
+    });
+  }
+
+  async function playWordAudio(word, remoteUrl = '') {
+    const audioState = wordAudioState(word);
+    const local = lookupVocabulary(word);
+    const spokenWord = local && local.entry ? local.entry.word : word;
+    const candidates = [];
+    if (audioState.path && audioManifest.files.includes(audioState.path)) candidates.push({ type: 'file', value: audioState.path });
+    const direct = directCourseWord(word);
+    if (direct) candidates.push({ type: 'file', value: audioPathFor(direct.id) });
+    if (remoteUrl) candidates.push({ type: 'url', value: remoteUrl });
+    if (audioState.url) candidates.push({ type: 'url', value: audioState.url });
+    candidates.push({ type: 'url', value: 'https://dict.youdao.com/dictvoice?audio=' + encodeURIComponent(spokenWord) + '&type=2' });
+    for (const candidate of candidates) {
+      const seen = candidates.indexOf(candidate);
+      if (candidates.findIndex(item => item.value === candidate.value) !== seen) continue;
+      try {
+        if (candidate.type === 'file') await playAudioFiles([candidate.value], 0.9, 0);
+        else await playRemoteAudioUrl(candidate.value);
+        return;
+      } catch (_) {}
     }
+    if ('speechSynthesis' in window && window.SpeechSynthesisUtterance) {
+      try {
+        cancelSpeech();
+        speechSynthesis.cancel();
+        const utterance = new SpeechSynthesisUtterance(spokenWord);
+        utterance.lang = 'en-US';
+        utterance.rate = 0.9;
+        speechSynthesis.speak(utterance);
+        return;
+      } catch (_) {}
+    }
+    showToast('这个单词的读音暂时无法播放，请检查网络后再试。', 'error');
   }
 
   function openDatabase() {
@@ -3304,7 +3344,7 @@
         <div class="filter-chips">
           ${[['all','全部'],['reviewing','复习中'],['upcoming','即将学习'],['learning','正在学'],['known','已认识']].map(item => `<button type="button" class="${vocabularyDeckFilter === item[0] ? 'active' : ''}" data-action="filter-vocabulary" data-filter="${item[0]}">${item[1]}</button>`).join('')}
         </div>
-        <div class="notice ${readyWordAudio === VOCABULARY.total ? 'success' : ''}"><span>♪</span><div><strong>声音包：${readyWordAudio}/${VOCABULARY.total} 个单词已准备</strong>${readyWordAudio === VOCABULARY.total ? '全部单词都可以点击发音。' : '未准备的词会显示“读音准备中”，不会出现无反应按钮。'}</div></div>
+        <div class="notice ${readyWordAudio === VOCABULARY.total ? 'success' : ''}"><span>♪</span><div><strong>离线声音包：${readyWordAudio}/${VOCABULARY.total} 个单词已下载</strong>${readyWordAudio === VOCABULARY.total ? '全部单词都可离线发音。' : '未下载的词会自动使用在线词典发音；所有词都可以立即点击。'}</div></div>
         <section class="card card-body">
           <label class="field-label">补充导入其他单词<textarea class="text-area" id="wordbookImport" style="min-height:90px" placeholder="每行一个单词；也可以粘贴：单词, 释义"></textarea></label>
           <button class="btn" type="button" data-action="import-wordbook">导入单词</button>
@@ -5357,6 +5397,9 @@
       assert(card.includes(slice.entry.meaning), '本地词卡没有显示 PDF 释义');
       assert(card.includes('听读音'), '声音已准备时词卡没有开放播放');
       assert(!card.includes('近义词') && !card.includes('dictionary-sense'), '精简词卡仍包含近义词或联网英文解释');
+      const onlineFallbackCard = wordCardHTML('slice', false);
+      assert(onlineFallbackCard.includes('听读音') && !onlineFallbackCard.includes('读音准备中'), '离线包未下载时仍卡在读音准备中');
+      assert(wordAudioState('slice').source === 'online-dictionary' || wordAudioState('slice').source !== 'preparing', '没有在线发音回退');
       return '复习中 2063 · 即将学习 1260 · slices → slice';
     });
 
