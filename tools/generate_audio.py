@@ -31,7 +31,7 @@ MAX_ATTEMPTS = 5
 
 async def synthesize_one(task: dict, semaphore: asyncio.Semaphore) -> tuple[str, bool, str]:
     destination = ROOT / task["file"]
-    if destination.exists() and destination.stat().st_size > 1500:
+    if destination.exists() and destination.stat().st_size > 300:
         return task["file"], True, "cached"
 
     destination.parent.mkdir(parents=True, exist_ok=True)
@@ -50,7 +50,7 @@ async def synthesize_one(task: dict, semaphore: asyncio.Semaphore) -> tuple[str,
                     pitch=PITCH,
                 )
                 await communicator.save(str(temporary))
-                if not temporary.exists() or temporary.stat().st_size < 1500:
+                if not temporary.exists() or temporary.stat().st_size < 300:
                     raise RuntimeError("生成的音频文件为空或过小")
                 os.replace(temporary, destination)
                 return task["file"], True, f"generated attempt {attempt}"
